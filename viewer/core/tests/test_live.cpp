@@ -798,6 +798,42 @@ TEST(live_states_texts_and_stall) {
     CHECK_EQ(rv_open_ex(n.s, path.c_str(), 4u), RV_E_INVALID_ARGUMENT);
 }
 
+TEST(live_waiting_file_in_format_2_is_unreadable_plainly) {
+    // M4: a followed file that turns out to be format 2.0 (written in two
+    // pieces) fails once, with the plain reason as its live text, and stays
+    // failed: no crash, no endless retry.
+    rvtest::TempDir dir;
+    const std::string path = dir.path("v2.grtrace");
+    const Bytes b = rvtest::spec_v2_example();
+    Session g;
+    CHECK_EQ(rv_open_ex(g.s, path.c_str(), RV_OPEN_WAIT | RV_OPEN_LIVE), RV_OK);
+    CHECK_EQ(rv_poll(g.s, 0, nullptr, nullptr), RV_OK);
+    CHECK(synth::write_file(path, Bytes(b.begin(), b.begin() + 8)));
+    CHECK_EQ(rv_poll(g.s, 1, nullptr, nullptr), RV_OK);
+    rv_live l;
+    rv_live_get(g.s, &l);
+    CHECK_EQ(l.state, static_cast<uint32_t>(RV_LIVE_WAITING));
+    rvtest::append_file(path, b.data() + 8, b.size() - 8);
+    uint32_t added = 7;
+    CHECK_EQ(rv_poll(g.s, 2, &added, nullptr), RV_E_UNSUPPORTED);
+    CHECK_EQ(added, 0u);
+    CHECK_STREQ(rv_last_error(g.s), rvtest::kV2Refusal);
+    rv_live_get(g.s, &l);
+    CHECK_EQ(l.state, static_cast<uint32_t>(RV_LIVE_FAILED));
+    CHECK_EQ(l.chunks, 0u);
+    const char *text = nullptr;
+    CHECK_EQ(rv_live_text(g.s, &text), RV_OK);
+    CHECK_EQ(std::string(text), "Unreadable: " + std::string(rvtest::kV2Refusal));
+    // a later poll fails again at once with the same reason
+    CHECK(rv_poll(g.s, 3, &added, nullptr) != RV_OK);
+    CHECK_EQ(added, 0u);
+    CHECK_STREQ(rv_last_error(g.s), rvtest::kV2Refusal);
+    rv_live_get(g.s, &l);
+    CHECK_EQ(l.state, static_cast<uint32_t>(RV_LIVE_FAILED));
+    rv_live_text(g.s, &text);
+    CHECK_EQ(std::string(text), "Unreadable: " + std::string(rvtest::kV2Refusal));
+}
+
 TEST(live_replacement_is_detected_and_reloads) {
     rvtest::TempDir dir;
     const std::string path = dir.path("run.grtrace");

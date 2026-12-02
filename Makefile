@@ -16,7 +16,7 @@ SHARED   = -shared -fPIC
 endif
 SRC      = gridrouter/gridrouter.c gridrouter/gridrouter.h
 
-.PHONY: all test test-quick test-kicad bench clean
+.PHONY: all test test-quick test-kicad test-boards bench clean
 
 all: $(LIB)
 
@@ -31,6 +31,11 @@ test-quick: $(LIB)
 
 test-kicad: $(LIB)
 	$(KPY) tests/run_all.py
+
+# Real-board known-answer tests KA-1..KA-7 (README "Real-board tests"); the boards are
+# found through GRIDROUTER_KA_DIR, and the tests that need them are skipped without it.
+test-boards: $(LIB)
+	$(KPY) tests/test_boards.py
 
 bench: $(LIB)
 	$(PYTHON) tests/bench.py

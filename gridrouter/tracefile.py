@@ -1,17 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Trevor Attema, Teklabs Digital
 
-"""gridrouter trace files (.grtrace), format version 1.0.
+"""gridrouter trace files (.grtrace), format versions 1.0 and 2.0.
 
 The format is specified in docs/TRACE_FORMAT.md; this module follows it and
-nothing else.  It holds:
+nothing else.  Version 2.0 (spec section 18) records routers with 2 to 8
+layers and per-net settings: it changes the RUN, GRDS and SRCH layouts and
+adds NSET, LOCK, CLSS, PLNE, FIXD, RSRV, RLSE and BVIA (TAGS2; CLSS and the class fields of
+NSET, SRCH, CMIT, VIA, PAD and GRDS only for a router with net classes, section 18.13; PLNE, the
+SRCH links fields and NSET bit 2 only for a router with links layers or planes, section 18.14;
+FIXD only for a router with fixed copper, section 18.15; RSRV and RLSE only for reservations,
+section 18.16; BVIA only for block_vias, section 18.17); every other chunk is packed and
+parsed as in 1.0.  The module
+holds:
 
-  * payload packers, one per chunk tag (``pack(tag, fields)``), and
+  * payload packers, one per chunk tag (``pack(tag, fields, major=1)``), and
     ``TraceWriter``, the low-level chunk writer (one write and one flush per
-    chunk, so a reader can follow a growing file);
+    chunk, so a reader can follow a growing file; ``major`` sets the header);
   * ``BoardWriter``, which builds a ``BRD `` payload from plain values (no
     pcbnew; gridrouter/kicad_trace.py or a synthetic board feeds it);
-  * ``TraceReader`` / ``read_trace``, which parse every 1.0 chunk into plain
+  * ``TraceReader`` / ``read_trace``, which parse every 1.0 and 2.0 chunk into plain
     objects (``types.SimpleNamespace`` with the field names of the spec),
     skip unknown tags, ignore trailing payload bytes, report corrupt chunks
     and stop quietly at a chunk that is not completely written yet;
@@ -34,12 +42,15 @@ import sys
 import time
 from types import SimpleNamespace
 
-__all__ = ["MAGIC", "MAJOR", "MINOR", "NONE32", "BLOCK", "TAGS", "TraceWriter", "BoardWriter",
+__all__ = ["MAGIC", "MAJOR", "MINOR", "MAJORS", "NONE32", "BLOCK", "TAGS", "TAGS2", "TraceWriter",
+           "BoardWriter",
            "TraceReader", "read_trace", "pack", "parse", "replay", "check", "summary",
            "CorruptChunk"]
 
 MAGIC = b"GRTRACE\0"
-MAJOR, MINOR = 1, 0
+MAJOR, MINOR = 1, 0             # the default version a writer writes
+MAJORS = (1, 2)                 # the major versions this module reads and writes
+MAX_LAYERS = MAX_LEVELS = 8     # RUN nl, nlev bounds in 2.0 (RT_MAXL, RT_MAXLEV)
 NONE32 = 0xFFFFFFFF
 BLOCK = 1 << 30
 MAX_SIDE = 8192                 # largest RUN nx, ny: the router's RT_MAXSIDE (spec 3.4)
@@ -49,6 +60,9 @@ CHUNK = struct.Struct("<4sId")              # 16 bytes
 
 TAGS = ("RUN ", "NETS", "PAD ", "RECT", "DISC", "VIA ", "SNAP", "GRDS", "RNB ", "RNE ",
         "SRCH", "CMIT", "RBLD", "RIP ", "DROP", "MARK", "ROUT", "BRD ", "END ")
+TAGS2 = TAGS[:-1] + ("NSET", "LOCK", "CLSS", "PLNE", "FIXD", "RSRV", "RLSE", "BVIA",
+                     "END ")                # 2.0: + NSET (18.11), LOCK (18.12), CLSS (18.13),
+#                                    PLNE (18.14), FIXD (18.15), RSRV, RLSE (18.16), BVIA (18.17)
 
 # SRCH flags (7.11)
 S_WIDE, S_HAS_GOAL, S_HAS_MAX, S_VIA_GOAL, S_RELAX, S_FOUND, S_NEW_VIA, S_HAS_COSTS, \
@@ -66,6 +80,7 @@ ROLE_PAD, ROLE_GRAPHIC, ROLE_TEXT, ROLE_ZONE_FILL, ROLE_ZONE_OUTLINE, ROLE_OUTLI
 _BIG = sys.byteorder == "big"
 
 _RUN = struct.Struct("<17iI12d")
+_RUN2 = struct.Struct("<17iI12dii")         # 2.0: + nl, nlev
 _PAD = struct.Struct("<iI10d")
 _RECT = struct.Struct("<IiII6d")
 _DISC = struct.Struct("<6i")
@@ -74,6 +89,22 @@ _RNB = struct.Struct("<IiIiII")
 _RNB_PAD = struct.Struct("<ddII")
 _RNE = struct.Struct("<IiiIII")
 _SRCH = struct.Struct("<IIIiIiiiqqqdIIIIIIII")
+_SRCH2 = struct.Struct("<IIIiIiiiqqqdIIIIIIIIiiIiqIIII")     # 2.0: + the query, status
+_GRDS2 = struct.Struct("<IIII")
+_NSET = struct.Struct("<iIiI")             # 2.0 (18.11)
+_LOCK = struct.Struct("<iI")               # 2.0 (18.12)
+_NSET_CLS = struct.Struct("<iI")           # 2.0, class sessions: + cls, reserved (18.13)
+_CLSS = struct.Struct("<IIIIiI5d")         # 2.0 (18.13)
+_CLSS_CLASS = struct.Struct("<5d4i")
+_SRCH_LINKS = struct.Struct("<IIII")       # 2.0, PLNE sessions: SRCH at 136 (18.14)
+_PLNE = struct.Struct("<IIII")             # 2.0 (18.14)
+_PLNE_ENT = struct.Struct("<iiIIddddii")
+_FIXD = struct.Struct("<iIiiII6d")         # 2.0 (18.15)
+_RSRV = struct.Struct("<iiIIIIiiiiIIII4d")  # 2.0 (18.16)
+_RLSE = struct.Struct("<ii")
+_BVIA = struct.Struct("<iIiiii4d")          # 2.0 (18.17)
+_VIA_CLS = struct.Struct("<iI")            # 2.0, class sessions: + cls, reserved (18.13)
+_PAD_EXT = struct.Struct("<Ii")            # 2.0: + pflags, cls (18.13)
 _CMIT = struct.Struct("<IiIiIIIIIId")
 _STUB = struct.Struct("<II5d")
 _IJ = struct.Struct("<ii")
@@ -93,6 +124,33 @@ _TEXT = struct.Struct("<iiiid")
 assert (_RUN.size, _PAD.size, _RECT.size, _DISC.size, _VIA.size, _SRCH.size, _CMIT.size,
         _STUB.size, _END.size, _HOLE.size, _FP.size) == (168, 88, 64, 24, 32, 96, 48, 48, 40,
                                                          40, 24)
+assert (_RUN2.size, _SRCH2.size, _NSET.size, _LOCK.size) == (176, 136, 16, 8)
+assert (_CLSS.size, _CLSS_CLASS.size) == (64, 56)
+assert (_PLNE.size, _PLNE_ENT.size, _SRCH2.size + _SRCH_LINKS.size) == (16, 56, 152)
+assert _FIXD.size == 72
+assert (_RSRV.size, _RLSE.size, _BVIA.size) == (88, 8, 56)
+SRCH_LINKS_LEN = 152                    # SRCH fixed_len with links_mask, nseed, nvban (18.14)
+# NSET nflags (18.14), PLNE eflags (18.14)
+N_NO_LINKS = 4
+E_LINKS, E_PLANE = 1, 2
+# SRCH qflags (18.5); NSET nflags (18.11, 18.13)
+Q_NO_VIA = 1
+N_NO_VIA = 1
+N_ALLOW_FALLBACK = 2
+N_MAX_RIPS = 8                          # NSET nflags: the net's own rip budget in max_rips (18.11)
+# CLSS cflags, PAD pflags (18.13)
+C_EDGE_SAFE, C_MERGE_LEVELS = 1, 2
+P_ALLOW_VIAS = 1
+MAX_PLANES = 8
+# LOCK op (18.12)
+L_UNLOCK, L_LOCK = 0, 1
+# FIXD kind (18.15)
+F_SEGMENT, F_VIA = 0, 1
+FIXD_KINDS = ("segment", "via")
+# RSRV kind and rflags (18.16)
+RSRV_KINDS = ("cells", "area")
+R_USED, R_SNAPPED = 1, 2
+LAYER_MODES = ("route", "links", "none")    # RUN layer_mode values (18.2)
 
 
 class CorruptChunk(ValueError):
@@ -172,11 +230,14 @@ def _g(obj, name, default=None):
 
 
 # -- payload packers ------------------------------------------------------------
-def pack(tag, f):
+def pack(tag, f, major=1):
     """Payload bytes of chunk `tag` from the fields in f (dict or namespace) with
     the field names of the spec; counts (nd, npads, nsrc, ...) are derived from
-    the lists.  The inverse of parse()."""
-    fn = _PACKERS.get(tag)
+    the lists.  major: the file's version (RUN, GRDS and SRCH differ in 2.0).
+    The inverse of parse()."""
+    if major not in MAJORS:
+        raise ValueError("trace format major version %r: only %s" % (major, MAJORS))
+    fn = (_PACKERS2 if major == 2 else _PACKERS).get(tag) or _PACKERS.get(tag)
     if fn is None:
         raise ValueError("no packer for tag %r" % tag)
     return fn(f)
@@ -208,6 +269,41 @@ def _pack_run(f):
             + pack_str(_g(f, "producer", "")) + pack_str(names[0]) + pack_str(names[1]))
 
 
+def _pack_run2(f):
+    dirs = [tuple(d) for d in _g(f, "dirs")]
+    nd = len(dirs)
+    names = list(_g(f, "layer_name"))
+    nl = len(names)
+    nlev = _g(f, "nlev", 2)
+    rt, rw, rv = _g(f, "r_track"), _g(f, "r_wide"), _g(f, "r_via")
+    pc, em = _g(f, "pad_clear"), _g(f, "edge_margin")
+    head = _RUN2.pack(
+        _g(f, "nx"), _g(f, "ny"), nd, _g(f, "block", BLOCK), _g(f, "via_cost"), _g(f, "rip_cost"),
+        _g(f, "max_rips"), _g(f, "h_max"), _g(f, "h_min"), _g(f, "h_off"),
+        rt[0], rt[1], rw[0], rw[1], rv[0], rv[1], _g(f, "r_via_space"), _u32(_g(f, "flags", 0)),
+        _g(f, "cell"), _g(f, "origin_x", 0.0), _g(f, "origin_y", 0.0), _g(f, "track"),
+        _g(f, "track_wide"), pc[0], pc[1], _g(f, "pad_novia"), em[0], em[1],
+        _g(f, "via_dia", 0.60), _g(f, "via_drill", 0.30), nl, nlev)
+    flat_dirs = []
+    for d in dirs:
+        flat_dirs += [int(d[0]), int(d[1]), int(d[2]) if len(d) > 2 else 0]
+    step = [list(row) for row in _g(f, "step")]
+    cost = [list(row) for row in _g(f, "layer_cost")]
+    modes = list(_g(f, "layer_mode"))
+    flat_turn = [-1 if t is None else int(t) for row in _g(f, "turn") for t in row]
+    if len(step) != nl or any(len(row) != nd for row in step):
+        raise ValueError("RUN: step must have one row of nd per layer")
+    if len(cost) != nl or any(len(row) != nl for row in cost) or len(modes) != nl:
+        raise ValueError("RUN: layer_cost (nl x nl) and layer_mode (nl) must match layer_name")
+    if len(flat_turn) != (nd + 1) * nd:
+        raise ValueError("RUN: turn does not match dirs")
+    modes = [LAYER_MODES.index(m) if isinstance(m, str) else int(m) for m in modes]
+    return (head + le_array("i", flat_dirs) + le_array("i", [int(v) for row in step for v in row])
+            + le_array("i", flat_turn) + le_array("i", [int(v) for row in cost for v in row])
+            + le_array("I", modes) + pack_str(_g(f, "producer", ""))
+            + b"".join(pack_str(n) for n in names))
+
+
 def _pack_nets(f):
     entries = list(_g(f, "entries"))
     out = bytearray(struct.pack("<I", len(entries)))
@@ -217,8 +313,12 @@ def _pack_nets(f):
 
 
 def _pack_pad(f):
-    return _PAD.pack(*[_g(f, k) for k in ("net", "layers", "power", "cx", "cy", "x0", "y0", "x1",
-                                          "y1", "d_t", "d_w", "d_novia")])
+    out = _PAD.pack(*[_g(f, k) for k in ("net", "layers", "power", "cx", "cy", "x0", "y0", "x1",
+                                         "y1", "d_t", "d_w", "d_novia")])
+    if _g(f, "cls") is not None or _g(f, "pflags"):        # 2.0: class or allow_vias (18.13)
+        cls = _g(f, "cls")
+        out += _PAD_EXT.pack(_u32(_g(f, "pflags", 0)), -1 if cls is None else cls)
+    return out
 
 
 def _pack_rect(f):
@@ -231,8 +331,11 @@ def _pack_disc(f):
 
 
 def _pack_via(f):
-    return _VIA.pack(_u32(_g(f, "copper_id")), _g(f, "net"), _g(f, "i"), _g(f, "j"), _g(f, "power"),
-                     _g(f, "added"), _g(f, "ctx"), _u32(_g(f, "route_id")))
+    out = _VIA.pack(_u32(_g(f, "copper_id")), _g(f, "net"), _g(f, "i"), _g(f, "j"), _g(f, "power"),
+                    _g(f, "added"), _g(f, "ctx"), _u32(_g(f, "route_id")))
+    if _g(f, "cls") is not None:            # 2.0, class sessions (18.13)
+        out += _VIA_CLS.pack(_g(f, "cls"), 0)
+    return out
 
 
 def _pack_snap(f):
@@ -251,6 +354,29 @@ def _pack_grds(f):
     if len(nv) != nc:
         raise ValueError("GRDS: novia has %d bytes, expected %d" % (len(nv), nc))
     parts.append(nv)
+    return b"".join(parts)
+
+
+def _pack_grds2(f):
+    nc, nl, nlev = _g(f, "nc"), _g(f, "nl"), _g(f, "nlev")
+    grids = list(_g(f, "grids"))
+    if len(grids) != nl * nlev:
+        raise ValueError("GRDS: %d grids, expected nl * nlev = %d" % (len(grids), nl * nlev))
+    parts = [_GRDS2.pack(_g(f, "which"), nc, nl, nlev), pack_str(_g(f, "label", ""))]
+    for k, g in enumerate(grids):
+        b = le_array("i", g)
+        if len(b) != 4 * nc:
+            raise ValueError("GRDS: grid %d has %d bytes, expected %d" % (k, len(b), 4 * nc))
+        parts.append(b)
+    nv = le_array("B", _g(f, "novia"))
+    if len(nv) != nc:
+        raise ValueError("GRDS: novia has %d bytes, expected %d" % (len(nv), nc))
+    parts.append(nv)
+    for k, p in enumerate(_g(f, "planes", None) or ()):    # class sessions: planes 1.. (18.13)
+        b = le_array("B", p)
+        if len(b) != nc:
+            raise ValueError("GRDS: plane %d has %d bytes, expected %d" % (k + 1, len(b), nc))
+        parts.append(b)
     return b"".join(parts)
 
 
@@ -303,12 +429,47 @@ def _pack_srch(f):
     return b"".join((head, src, tgt, path, tail))
 
 
+def _pack_srch2(f):
+    src = le_array("I", _g(f, "src", b""))
+    tgt = le_array("I", _g(f, "tgt", b""))
+    ban = le_array("I", _g(f, "ban", b""))
+    links = _g(f, "links_mask") is not None     # PLNE sessions (18.14): 152-byte fixed part
+    vban = le_array("I", _g(f, "vban", b"")) if links else b""
+    seed = le_array("I", _g(f, "seed", b"")) if links else b""
+    path = le_array("I", _g(f, "path", b""))
+    enc = _g(f, "enc", 0)
+    flags = _u32(_g(f, "flags", 0))
+    if enc == 0:
+        tc = le_array("I", _g(f, "trace_cell", b""))
+        td = le_array("i", _g(f, "trace_d", b"")) if flags & S_HAS_COSTS else b""
+        ntrace = len(tc) // 4
+        if td and len(td) != len(tc):
+            raise ValueError("SRCH: trace_d and trace_cell differ in length")
+        tail = tc + td
+    else:
+        ntrace = _g(f, "ntrace", 0)
+        tail = bytes(_g(f, "trace_raw", b""))
+    head = _SRCH2.pack(
+        _u32(_g(f, "search_id")), _u32(_g(f, "route_id", NONE32)), _g(f, "ctx", 0), _g(f, "net"),
+        flags, _g(f, "gi", 0), _g(f, "gj", 0), _g(f, "rips_at_call", 0), _g(f, "max_cost", -1),
+        _g(f, "cost", -1), _g(f, "expanded", -1), _g(f, "duration_s", 0.0),
+        len(src) // 4, len(tgt) // 4, len(path) // 4, ntrace, _u32(_g(f, "ntrace_total", ntrace)),
+        _u32(_g(f, "repeat_of", NONE32)), enc, SRCH_LINKS_LEN if links else _SRCH2.size,
+        _g(f, "level", 0), _g(f, "via_level", 1), _u32(_g(f, "layer_mask", NONE32)),
+        _g(f, "via_cost", -1), _g(f, "max_expand", 0), len(ban) // 4,
+        _u32(_g(f, "status", NONE32)), _u32(_g(f, "qflags", 0)), _u32(_g(f, "via_plane", 0)))
+    if links:
+        head += _SRCH_LINKS.pack(_u32(_g(f, "links_mask")), len(seed) // 4, len(vban) // 4, 0)
+    return b"".join((head, src, tgt, ban, vban, seed, path, tail))
+
+
 def _pack_cmit(f):
     stubs, vias = list(_g(f, "stubs")), list(_g(f, "vias"))
     path = le_array("I", _g(f, "path"))
     out = bytearray(_CMIT.pack(_u32(_g(f, "copper_id")), _g(f, "net"), _u32(_g(f, "flags")),
                                _g(f, "power"), _g(f, "ctx"), _u32(_g(f, "route_id")),
-                               len(path) // 4, len(stubs), len(vias), 0, _g(f, "width_mm")))
+                               len(path) // 4, len(stubs), len(vias), _u32(_g(f, "cls", 0)),
+                               _g(f, "width_mm")))
     for layer, x0, y0, x1, y1, w in stubs:
         out += _STUB.pack(layer, 0, x0, y0, x1, y1, w)
     for i, j in vias:
@@ -373,20 +534,154 @@ _PACKERS = {"RUN ": _pack_run, "NETS": _pack_nets, "PAD ": _pack_pad, "RECT": _p
             "RNB ": _pack_rnb, "RNE ": _pack_rne, "SRCH": _pack_srch, "CMIT": _pack_cmit,
             "RBLD": _pack_rbld, "RIP ": _pack_rip, "DROP": _pack_drop, "MARK": _pack_mark,
             "ROUT": _pack_rout, "BRD ": _pack_brd, "END ": _pack_end}
+def _pack_nset(f):
+    out = _NSET.pack(_g(f, "net"), _u32(_g(f, "nflags", 0)), _g(f, "via_cost", -1),
+                     _u32(_g(f, "max_rips", 0)))
+    if _g(f, "cls") is not None:            # class sessions (18.13)
+        out += _NSET_CLS.pack(_g(f, "cls"), 0)
+    return out
+
+
+def _pack_clss(f):
+    """CLSS (18.13) from a gridrouter.class_table() result (or a dict / namespace with its
+    names: names, default, cls, levels, planes, zone, edge, rules, nlev, edge_safe,
+    merge_levels)."""
+    names = list(_g(f, "names"))
+    cls, planes, zone = _g(f, "cls"), list(_g(f, "planes")), list(_g(f, "zone"))
+    nlev, edge, ru, levels = _g(f, "nlev"), _g(f, "edge"), _g(f, "rules"), list(_g(f, "levels"))
+    idx = {n: k for k, n in enumerate(names)}
+    if len(zone) != len(planes) or len(levels) != nlev or (edge is not None and len(edge) != nlev):
+        raise ValueError("CLSS: zone / levels / edge do not match planes and nlev")
+
+    def opt(v):
+        return -1.0 if v is None else float(v)
+    out = bytearray(_CLSS.pack(
+        len(names), nlev, len(planes),
+        (C_EDGE_SAFE if _g(f, "edge_safe") else 0) | (C_MERGE_LEVELS if _g(f, "merge_levels") else 0),
+        idx[_g(f, "default")], 0, float(ru["hole_clearance"]), float(ru["hole_to_hole"]),
+        float(ru["via_pad_dist"]), opt(ru.get("edge_clearance")), opt(ru.get("pad_clearance"))))
+    for (dia, drill), z in zip(planes, zone):
+        out += struct.pack("<3d", dia, drill, z)
+    out += struct.pack("<%dd" % nlev, *(edge if edge is not None else [0.0] * nlev))
+    for n in names:
+        c = cls[n]
+        rows = (c["pad_margin"], c["rad_track"], c["rad_via"])
+        if any(len(x) != nlev for x in rows) or len(c["rad_space"]) != len(planes):
+            raise ValueError("CLSS: class %r: a row does not match nlev / nplanes" % (n,))
+        out += _CLSS_CLASS.pack(c["track"], c["clearance"], c["via_dia"], c["drill"], c["h_via"],
+                                -1 if c["fallback"] is None else idx[c["fallback"]], c["level"],
+                                c["via_level"], c["plane"])
+        out += struct.pack("<%dd" % nlev, *c["pad_margin"])
+        out += le_array("i", list(c["rad_track"]) + list(c["rad_via"]) + list(c["rad_space"]))
+        _align8(out)
+    out += le_array("I", [(1 if lv["track"] else 0) | (2 if lv["via"] else 0) for lv in levels])
+    for n in names:
+        out += pack_str(n)
+    return bytes(out)
+
+
+def _pack_lock(f):
+    return _LOCK.pack(_g(f, "net"), _u32(_g(f, "op")))
+
+
+def _pack_plne(f):
+    """PLNE (18.14): link_retries, nkind and entries, each a dict / namespace with layer,
+    plane_net (0: none), link_max, min_neck, clearance (None), antipad (None: derived,
+    "class": per class, else mm), link_r2, neck_lo2, neck_hi2, and per eflags bit: area (bytes of nc,
+    None: not a links layer), cut_track, cut_via, pad_margin (nkind each) and outline."""
+    ents = list(_g(f, "entries"))
+    nk = _g(f, "nkind")
+    out = bytearray(_PLNE.pack(len(ents), _u32(_g(f, "link_retries")), nk, 0))
+    for e in ents:
+        area, pn = _g(e, "area"), _g(e, "plane_net", 0)
+        ef = (E_LINKS if area is not None else 0) | (E_PLANE if pn else 0)
+        ap, cl = _g(e, "antipad"), _g(e, "clearance")
+        ap = -1.0 if ap is None else -2.0 if ap == "class" else float(ap)
+        out += _PLNE_ENT.pack(_g(e, "layer"), pn, ef, _u32(_g(e, "neck_lo2", 0)),
+                              float(_g(e, "link_max", 0.0)),
+                              float(_g(e, "min_neck", 0.0)), -1.0 if cl is None else float(cl),
+                              ap, _g(e, "link_r2", 0), _g(e, "neck_hi2", 0))
+        if ef & E_PLANE:
+            ct, cv, pm = list(_g(e, "cut_track")), list(_g(e, "cut_via")), list(_g(e, "pad_margin"))
+            if not len(ct) == len(cv) == len(pm) == nk:
+                raise ValueError("PLNE: cut_track / cut_via / pad_margin are not nkind long")
+            out += le_array("i", ct + cv)
+            _align8(out)
+            out += struct.pack("<%dd" % nk, *pm)
+            out += bytes(_g(e, "outline"))
+            out += b"\0" * (-len(out) % 8)
+        if ef & E_LINKS:
+            out += bytes(area)
+            out += b"\0" * (-len(out) % 8)
+    return bytes(out)
+
+
+def _pack_fixd(f):
+    """FIXD (18.15): net, kind (0 / 1 or "segment" / "via"), layer (None: -1), cls (None: -1),
+    piece, x0, y0, x1, y1, width, drill (None: 0)."""
+    kind = _g(f, "kind")
+    if isinstance(kind, str):
+        kind = FIXD_KINDS.index(kind)
+    layer, cls, drill = _g(f, "layer"), _g(f, "cls"), _g(f, "drill")
+    return _FIXD.pack(_g(f, "net"), _u32(kind), -1 if layer is None else layer,
+                      -1 if cls is None else cls, _u32(_g(f, "piece")), 0,
+                      *(float(_g(f, k)) for k in ("x0", "y0", "x1", "y1", "width")),
+                      0.0 if drill is None else float(drill))
+
+
+def _pack_rsrv(f):
+    """RSRV (18.16): rid, net, kind (0 / 1 or "cells" / "area"), rflags, layers (a mask), rad
+    (kind 0), box (i0, j0, i1, j1; kind 1), area (x0, y0, x1, y1 mm; kind 1), cells, anchors,
+    cov (encoded cells)."""
+    kind = _g(f, "kind")
+    if isinstance(kind, str):
+        kind = RSRV_KINDS.index(kind)
+    rad = list(_g(f, "rad", None) or ())
+    cells, anchors, cov = (list(_g(f, k, None) or ()) for k in ("cells", "anchors", "cov"))
+    box = _g(f, "box", None) or (0, 0, 0, 0)
+    area = _g(f, "area", None) or (0.0, 0.0, 0.0, 0.0)
+    out = bytearray(_RSRV.pack(_g(f, "rid"), _g(f, "net"), _u32(kind), _u32(_g(f, "rflags", 0)),
+                               _u32(_g(f, "layers", 0)), len(rad), *(int(v) for v in box),
+                               len(cells), len(anchors), len(cov), 0,
+                               *(float(v) for v in area)))
+    out += le_array("i", rad)
+    for x in (cells, anchors, cov):
+        out += le_array("I", x)
+    return bytes(out)
+
+
+def _pack_rlse(f):
+    return _RLSE.pack(_g(f, "rid"), _g(f, "net"))
+
+
+def _pack_bvia(f):
+    """BVIA (18.17): net (BLOCK: none), nplanes, box (i0, j0, i1, j1), x0, y0, x1, y1 (mm)."""
+    return _BVIA.pack(_g(f, "net"), _u32(_g(f, "nplanes")), *(int(v) for v in _g(f, "box")),
+                      *(float(_g(f, k)) for k in ("x0", "y0", "x1", "y1")))
+
+
+_PACKERS2 = {"RUN ": _pack_run2, "GRDS": _pack_grds2, "SRCH": _pack_srch2,    # 2.0 layouts
+             "NSET": _pack_nset, "LOCK": _pack_lock, "CLSS": _pack_clss,        # 2.0 only
+             "PLNE": _pack_plne, "FIXD": _pack_fixd, "RSRV": _pack_rsrv,
+             "RLSE": _pack_rlse, "BVIA": _pack_bvia}
 
 
 # -- writer ---------------------------------------------------------------------
 class TraceWriter:
     """File header plus chunks.  Each chunk is built in memory (header, payload,
-    padding) and written with one write() and one flush() (spec 3.3)."""
+    padding) and written with one write() and one flush() (spec 3.3).  major: the
+    version in the header, 1 (default) or 2; the caller packs payloads for it."""
 
-    def __init__(self, path, open_time=None):
+    def __init__(self, path, open_time=None, major=MAJOR):
+        if major not in MAJORS:
+            raise ValueError("trace format major version %r: only %s" % (major, MAJORS))
         self.path = path
+        self.major = major
         self.f = open(path, "wb")
         self.open_time = time.time() if open_time is None else float(open_time)
         self._t0 = time.perf_counter()
         self._last_t = 0.0
-        self.f.write(HEADER.pack(MAGIC, MAJOR, MINOR, 0, self.open_time))
+        self.f.write(HEADER.pack(MAGIC, major, MINOR, 0, self.open_time))
         self.f.flush()
         self.offset = HEADER.size           # file offset of the next chunk
 
@@ -630,6 +925,40 @@ def _parse_run(c, ctx):
     f.turn = [list(t[k * nd:(k + 1) * nd]) for k in range(nd + 1)]
     f.producer = c.str()
     f.layer_name = [c.str(), c.str()]
+    f.nl = f.nlev = 2
+    return f
+
+
+def _parse_run2(c, ctx):
+    v = c.st(_RUN2)
+    f = SimpleNamespace(
+        nx=v[0], ny=v[1], nd=v[2], block=v[3], via_cost=v[4], rip_cost=v[5], max_rips=v[6],
+        h_max=v[7], h_min=v[8], h_off=v[9], r_track=[v[10], v[11]], r_wide=[v[12], v[13]],
+        r_via=[v[14], v[15]], r_via_space=v[16], flags=v[17], cell=v[18], origin_x=v[19],
+        origin_y=v[20], track=v[21], track_wide=v[22], pad_clear=[v[23], v[24]], pad_novia=v[25],
+        edge_margin=[v[26], v[27]], via_dia=v[28], via_drill=v[29], nl=v[30], nlev=v[31])
+    if not (0 < f.nx <= MAX_SIDE and 0 < f.ny <= MAX_SIDE):
+        raise CorruptChunk("RUN: grid %d x %d; nx and ny must be 1 to %d (the router's limit)"
+                           % (f.nx, f.ny, MAX_SIDE))
+    if not (2 <= f.nl <= MAX_LAYERS and 2 <= f.nlev <= MAX_LEVELS):
+        raise CorruptChunk("RUN: nl = %d, nlev = %d; each must be 2 to %d (spec 18.6)"
+                           % (f.nl, f.nlev, MAX_LAYERS))
+    nd, nl = f.nd, f.nl
+    if nd < 0 or nd > 4096:
+        raise CorruptChunk("RUN: nd = %d" % nd)
+    d = c.arr("i", 3 * nd)
+    f.dirs = [(d[3 * k], d[3 * k + 1], d[3 * k + 2]) for k in range(nd)]
+    s = c.arr("i", nl * nd)
+    f.step = [list(s[k * nd:(k + 1) * nd]) for k in range(nl)]
+    t = c.arr("i", (nd + 1) * nd)
+    f.turn = [list(t[k * nd:(k + 1) * nd]) for k in range(nd + 1)]
+    lc = c.arr("i", nl * nl)
+    f.layer_cost = [list(lc[k * nl:(k + 1) * nl]) for k in range(nl)]
+    f.layer_mode = list(c.arr("I", nl))
+    if any(m >= len(LAYER_MODES) for m in f.layer_mode):
+        raise CorruptChunk("RUN: layer_mode %r; each must be 0 to 2" % (f.layer_mode,))
+    f.producer = c.str()
+    f.layer_name = [c.str() for _ in range(nl)]
     return f
 
 
@@ -644,8 +973,13 @@ def _parse_nets(c, ctx):
 
 def _parse_pad(c, ctx):
     v = c.st(_PAD)
-    return SimpleNamespace(**dict(zip(("net", "layers", "power", "cx", "cy", "x0", "y0", "x1", "y1",
-                                       "d_t", "d_w", "d_novia"), v)))
+    f = SimpleNamespace(**dict(zip(("net", "layers", "power", "cx", "cy", "x0", "y0", "x1", "y1",
+                                    "d_t", "d_w", "d_novia"), v)))
+    f.pflags, f.cls = 0, None
+    if ctx.get("major") == 2 and c.n - c.o >= _PAD_EXT.size:   # 18.13
+        f.pflags, cls = c.st(_PAD_EXT)
+        f.cls = None if cls < 0 else cls
+    return f
 
 
 def _parse_rect(c, ctx):
@@ -661,8 +995,12 @@ def _parse_disc(c, ctx):
 
 def _parse_via(c, ctx):
     v = c.st(_VIA)
-    return SimpleNamespace(**dict(zip(("copper_id", "net", "i", "j", "power", "added", "ctx",
-                                       "route_id"), v)))
+    f = SimpleNamespace(**dict(zip(("copper_id", "net", "i", "j", "power", "added", "ctx",
+                                    "route_id"), v)))
+    f.cls = None
+    if ctx.get("major") == 2 and c.n - c.o >= _VIA_CLS.size:   # 18.13
+        f.cls = c.st(_VIA_CLS)[0]
+    return f
 
 
 def _parse_snap(c, ctx):
@@ -679,6 +1017,24 @@ def _parse_grds(c, ctx):
     for k in ("T0", "T1", "W0", "W1"):
         setattr(f, k, c.arr("i", nc))
     f.novia = c.raw(nc)
+    return f
+
+
+def _parse_grds2(c, ctx):
+    which, nc, nl, nlev = c.st(_GRDS2)
+    label = c.str()
+    for name, got in (("nc", nc), ("nl", nl), ("nlev", nlev)):
+        if ctx.get(name) is not None and got != ctx[name]:
+            raise CorruptChunk("GRDS: %s = %d, current RUN has %d" % (name, got, ctx[name]))
+    if not (2 <= nl <= MAX_LAYERS and 2 <= nlev <= MAX_LEVELS):
+        raise CorruptChunk("GRDS: nl = %d, nlev = %d" % (nl, nlev))
+    c.need((4 * nl * nlev + 1) * nc)
+    f = SimpleNamespace(which=which, nc=nc, nl=nl, nlev=nlev, label=label)
+    f.grids = [c.arr("i", nc) for _ in range(nl * nlev)]
+    f.novia = c.raw(nc)
+    f.planes = []                           # class sessions: planes 1.. (18.13)
+    while nc and c.n - c.o >= nc and len(f.planes) < MAX_PLANES - 1:
+        f.planes.append(c.raw(nc))
     return f
 
 
@@ -722,10 +1078,40 @@ def _parse_srch(c, ctx):
     return f
 
 
+_SRCH2_NAMES = _SRCH_NAMES[:-1] + ("fixed_len", "level", "via_level", "layer_mask", "via_cost",
+                                   "max_expand", "nban", "status", "qflags", "via_plane")
+
+
+def _parse_srch2(c, ctx):
+    f = SimpleNamespace(**dict(zip(_SRCH2_NAMES, c.st(_SRCH2))))
+    if f.fixed_len < _SRCH2.size or f.fixed_len & 7:
+        raise CorruptChunk("SRCH: fixed_len = %d (at least %d, a multiple of 8)"
+                           % (f.fixed_len, _SRCH2.size))
+    c.need(f.fixed_len - _SRCH2.size)
+    f.links_mask, f.nseed, f.nvban = None, 0, 0
+    if f.fixed_len >= SRCH_LINKS_LEN:       # PLNE sessions (18.14)
+        f.links_mask, f.nseed, f.nvban, _ = c.st(_SRCH_LINKS)
+    c.o = f.fixed_len                       # fields of a later 2.x minor are skipped
+    f.src = c.arr("I", f.nsrc)
+    f.tgt = c.arr("I", f.ntgt)
+    f.ban = c.arr("I", f.nban)
+    f.vban = c.arr("I", f.nvban)
+    f.seed = c.arr("I", f.nseed)
+    f.path = c.arr("I", f.npath)
+    if f.enc == 0:
+        f.trace_cell = c.arr("I", f.ntrace)
+        f.trace_d = c.arr("i", f.ntrace) if f.flags & S_HAS_COSTS else array.array("i")
+        f.trace_raw = None
+    else:                                   # unknown encoding: no wavefront (7.11)
+        f.trace_cell, f.trace_d = array.array("I"), array.array("i")
+        f.trace_raw = bytes(c.b[c.o:])
+    return f
+
+
 def _parse_cmit(c, ctx):
     v = c.st(_CMIT)
     f = SimpleNamespace(copper_id=v[0], net=v[1], flags=v[2], power=v[3], ctx=v[4], route_id=v[5],
-                        width_mm=v[10])
+                        width_mm=v[10], cls=v[9])     # cls: class index + 1, 0 none (18.13)
     npath, nstub, nvia = v[6], v[7], v[8]
     c.need(nstub * _STUB.size + nvia * 8 + npath * 4)
     f.stubs = []
@@ -867,16 +1253,141 @@ _PARSERS = {"RUN ": _parse_run, "NETS": _parse_nets, "PAD ": _parse_pad, "RECT":
             "RNB ": _parse_rnb, "RNE ": _parse_rne, "SRCH": _parse_srch, "CMIT": _parse_cmit,
             "RBLD": _parse_rbld, "RIP ": _parse_rip, "DROP": _parse_drop, "MARK": _parse_mark,
             "ROUT": _parse_rout, "BRD ": _parse_brd, "END ": _parse_end}
+def _parse_nset(c, ctx):
+    net, nflags, via_cost, max_rips = c.st(_NSET)
+    f = SimpleNamespace(net=net, nflags=nflags, via_cost=via_cost, max_rips=max_rips, cls=None)
+    if c.n - c.o >= _NSET_CLS.size:         # class sessions (18.13)
+        f.cls = c.st(_NSET_CLS)[0]
+    return f
 
 
-def parse(tag, payload, nc=None):
+def _parse_clss(c, ctx):
+    """CLSS (18.13) as a namespace like gridrouter.class_table()'s (levels without keys)."""
+    ncl, nlev, npl, cflags, dflt, _, hc, hh, vpd, ec, pc = c.st(_CLSS)
+    if ncl < 1 or not 2 <= nlev <= MAX_LEVELS or not 1 <= npl <= MAX_PLANES:
+        raise CorruptChunk("CLSS: nclass = %d, nlev = %d, nplanes = %d" % (ncl, nlev, npl))
+    if ctx.get("nlev") is not None and nlev != ctx["nlev"]:
+        raise CorruptChunk("CLSS: nlev = %d, current RUN has %d" % (nlev, ctx["nlev"]))
+    c.need(24 * npl + 8 * nlev + ncl * _CLSS_CLASS.size)
+    planes, zone = [], []
+    for _ in range(npl):
+        dia, drill, z = struct.unpack_from("<3d", c.b, c.o)
+        c.o += 24
+        planes.append((dia, drill))
+        zone.append(z)
+    edge = list(c.arr("d", nlev))
+    recs = []
+    for _ in range(ncl):
+        v = c.st(_CLSS_CLASS)
+        pm = list(c.arr("d", nlev))
+        rad = list(c.arr("i", 2 * nlev + npl))
+        c.align8()
+        recs.append((v, pm, rad))
+    kinds = list(c.arr("I", nlev))
+    names = [c.str() for _ in range(ncl)]
+    if not 0 <= dflt < ncl:
+        raise CorruptChunk("CLSS: default class %d of %d" % (dflt, ncl))
+    cls = {}
+    for n, (v, pm, rad) in zip(names, recs):
+        fb, lev, vlev, plane = v[5:9]
+        if not (-1 <= fb < ncl and 0 <= lev < nlev and 0 <= vlev < nlev and 0 <= plane < npl):
+            raise CorruptChunk("CLSS: class %r: an index out of range" % (n,))
+        cls[n] = dict(track=v[0], clearance=v[1], via_dia=v[2], drill=v[3], h_via=v[4],
+                      fallback=None if fb < 0 else names[fb], level=lev, via_level=vlev,
+                      plane=plane, pad_margin=pm, rad_track=rad[:nlev],
+                      rad_via=rad[nlev:2 * nlev], rad_space=rad[2 * nlev:])
+    rules = dict(hole_clearance=hc, hole_to_hole=hh, via_pad_dist=vpd,
+                 edge_clearance=None if ec < 0 else ec, pad_clearance=None if pc < 0 else pc)
+    return SimpleNamespace(names=names, default=names[dflt], cls=cls,
+                           levels=[{"track": bool(k & 1), "via": bool(k & 2)} for k in kinds],
+                           planes=planes, zone=zone, edge=None if ec < 0 else edge, rules=rules,
+                           nlev=nlev, nplanes=npl, edge_safe=bool(cflags & C_EDGE_SAFE),
+                           merge_levels=bool(cflags & C_MERGE_LEVELS))
+
+
+def _parse_lock(c, ctx):
+    net, op = c.st(_LOCK)
+    return SimpleNamespace(net=net, op=op)
+
+
+def _parse_plne(c, ctx):
+    """PLNE (18.14): link_retries, nkind, entries (namespaces with the _pack_plne names;
+    area / outline bytes or None, antipad None / "class" / mm, clearance None / mm)."""
+    n, retries, nk, _ = c.st(_PLNE)
+    nc = ctx.get("nc")
+    if nc is None:
+        raise CorruptChunk("PLNE: no RUN to give nc")
+    if n > MAX_LAYERS or nk > 1 << 16:
+        raise CorruptChunk("PLNE: nentry = %d, nkind = %d" % (n, nk))
+    ents = []
+    for _ in range(n):
+        layer, pn, ef, lo2, lmax, neck_mm, cl, ap, r2, hi2 = c.st(_PLNE_ENT)
+        if ef & ~(E_LINKS | E_PLANE) or not 0 <= layer < MAX_LAYERS:
+            raise CorruptChunk("PLNE: an entry with layer %d, eflags %#x" % (layer, ef))
+        e = SimpleNamespace(layer=layer, plane_net=pn, eflags=ef, link_max=lmax,
+                            min_neck=neck_mm, clearance=None if cl < 0 else cl,
+                            antipad=None if ap == -1 else "class" if ap == -2 else ap,
+                            link_r2=r2, neck_lo2=lo2, neck_hi2=hi2, cut_track=None,
+                            cut_via=None,
+                            pad_margin=None, outline=None, area=None)
+        if ef & E_PLANE:
+            k = list(c.arr("i", 2 * nk))
+            e.cut_track, e.cut_via = k[:nk], k[nk:]
+            c.align8()
+            e.pad_margin = list(c.arr("d", nk))
+            e.outline = c.raw(nc)
+            c.o += -c.o % 8
+        if ef & E_LINKS:
+            e.area = c.raw(nc)
+            c.o += -c.o % 8
+        ents.append(e)
+    return SimpleNamespace(link_retries=retries, nkind=nk, entries=ents)
+
+
+def _parse_fixd(c, ctx):
+    net, kind, layer, cls, piece, _r, x0, y0, x1, y1, width, drill = c.st(_FIXD)
+    return SimpleNamespace(net=net, kind=kind, layer=layer, cls=cls, piece=piece, x0=x0, y0=y0,
+                           x1=x1, y1=y1, width=width, drill=drill)
+
+
+def _parse_rsrv(c, ctx):
+    (rid, net, kind, rflags, layers, nrad, i0, j0, i1, j1, ncell, nanchor, ncov, _r,
+     x0, y0, x1, y1) = c.st(_RSRV)
+    for k in (nrad, ncell, nanchor, ncov):
+        c.need(4 * k)                       # before allocating: a corrupt count is caught
+    rad = list(c.arr("i", nrad))
+    cells, anchors, cov = (list(c.arr("I", k)) for k in (ncell, nanchor, ncov))
+    return SimpleNamespace(rid=rid, net=net, kind=kind, rflags=rflags, layers=layers, rad=rad,
+                           box=(i0, j0, i1, j1), area=(x0, y0, x1, y1), cells=cells,
+                           anchors=anchors, cov=cov)
+
+
+def _parse_rlse(c, ctx):
+    rid, net = c.st(_RLSE)
+    return SimpleNamespace(rid=rid, net=net)
+
+
+def _parse_bvia(c, ctx):
+    net, nplanes, i0, j0, i1, j1, x0, y0, x1, y1 = c.st(_BVIA)
+    return SimpleNamespace(net=net, nplanes=nplanes, box=(i0, j0, i1, j1), x0=x0, y0=y0, x1=x1,
+                           y1=y1)
+
+
+_PARSERS2 = {"RUN ": _parse_run2, "GRDS": _parse_grds2, "SRCH": _parse_srch2,  # 2.0 layouts
+             "NSET": _parse_nset, "LOCK": _parse_lock, "CLSS": _parse_clss,      # 2.0 only
+             "PLNE": _parse_plne, "FIXD": _parse_fixd, "RSRV": _parse_rsrv,
+             "RLSE": _parse_rlse, "BVIA": _parse_bvia}
+
+
+def parse(tag, payload, nc=None, major=1, nl=None, nlev=None):
     """Fields of one chunk payload (bytes) as a SimpleNamespace, or None for an
-    unknown tag.  Raises CorruptChunk if the payload is too short.  nc: nx * ny
-    of the current RUN, checked against GRDS."""
-    fn = _PARSERS.get(tag)
+    unknown tag.  Raises CorruptChunk if the payload is too short.  nc (and in
+    2.0 nl, nlev): of the current RUN, checked against GRDS.  major: the file's
+    version (RUN, GRDS and SRCH differ in 2.0)."""
+    fn = (_PARSERS2.get(tag) if major == 2 else None) or _PARSERS.get(tag)
     if fn is None:
         return None
-    return fn(_Cur(payload), {"nc": nc})
+    return fn(_Cur(payload), {"nc": nc, "nl": nl, "nlev": nlev, "major": major})
 
 
 class TraceReader:
@@ -900,7 +1411,7 @@ class TraceReader:
         self.errors = []
         self.off = 0
         self.size = 0
-        self._nc = None
+        self._nc = self._nl = self._nlev = None
         self.refresh()
 
     def _tail(self):
@@ -925,8 +1436,9 @@ class TraceReader:
             magic, major, minor, flags, open_time = HEADER.unpack_from(tail, 0)
             if magic != MAGIC:
                 raise ValueError("not a gridrouter trace file (magic %r)" % bytes(magic))
-            if major != MAJOR:
-                raise ValueError("unsupported trace format version %d.%d" % (major, minor))
+            if major not in MAJORS:
+                raise ValueError("unsupported trace format version %d.%d (this reader reads "
+                                 "major %s)" % (major, minor, " and ".join(map(str, MAJORS))))
             self.header = SimpleNamespace(major=major, minor=minor, flags=flags,
                                           open_time=open_time)
             pos = HEADER.size
@@ -949,13 +1461,16 @@ class TraceReader:
                                  error=None)
             payload = bytes(tail[pos + CHUNK.size:pos + CHUNK.size + ln])
             try:
-                ch.data = parse(tag, payload, self._nc)
+                ch.data = parse(tag, payload, self._nc, self.header.major, self._nl, self._nlev)
             except CorruptChunk as e:
                 ch.error = str(e)
                 self.errors.append("offset %d: %s chunk corrupt: %s" % (ch.offset, tag, e))
             if tag == "RUN ":
                 # a corrupt RUN starts a session with no known grid (spec 6 rule 2)
-                self._nc = None if ch.data is None else ch.data.nx * ch.data.ny
+                d = ch.data
+                self._nc = None if d is None else d.nx * d.ny
+                self._nl = None if d is None else d.nl
+                self._nlev = None if d is None else d.nlev
             self.chunks.append(ch)
             added += 1
             pos = nxt
@@ -974,44 +1489,166 @@ def read_trace(source):
 
 
 # -- replay and checks -------------------------------------------------------------
+class _Reservations:
+    """The live reservations of one session (spec 18.16), kept by RSRV, RLSE and the changes
+    of state CMIT, RIP and SNAP make, in file order."""
+
+    def __init__(self):
+        self.live = {}                      # rid -> namespace(net, used, anchors, cov)
+        self.snapped = False                # the router has made a snapshot
+        self.last = 0                       # the largest rid of the session
+
+    def rsrv(self, d):
+        if d.rflags & R_SNAPPED:
+            self.snapped = True
+        an = set(d.anchors)
+        self.live[d.rid] = SimpleNamespace(net=d.net, used=bool(d.rflags & R_USED), anchors=an,
+                                           cov=set(d.cov) & an)
+        self.last = max(self.last, d.rid)
+
+    def cmit(self, net, path):
+        cells = None
+        for rid in sorted(self.live):
+            x = self.live[rid]
+            if x.net != net or x.used or not x.anchors:
+                continue
+            if cells is None:
+                cells = set(path)
+            x.cov |= x.anchors & cells
+            if x.cov == x.anchors:
+                if self.snapped:
+                    x.used = True
+                else:
+                    del self.live[rid]
+
+    def rip(self, net):
+        if self.snapped:
+            for x in self.live.values():
+                if x.net == net:
+                    x.cov = set()
+                    x.used = False
+
+    def snap(self):
+        self.snapped = True
+        for rid in sorted(self.live):
+            x = self.live[rid]
+            if x.used:
+                del self.live[rid]
+            else:
+                x.anchors -= x.cov
+                x.cov = set()
+
+    def state(self):
+        return {rid: (x.net, "used" if x.used else "active")
+                for rid, x in sorted(self.live.items())}
+
+
 def replay(trace, upto=None):
     """Copper state (spec section 8) just after chunk index `upto` (default: the last).
 
     Returns a namespace: run (the latest RUN's fields, or None if there is no RUN or
-    the latest one is corrupt), alive {copper_id: chunk}, edges {net: {layer: set of
+    the latest one is corrupt), net_settings {net: (no_via, via_cost)} of the nets
+    whose NSET settings (2.0, spec 18.11) differ from the defaults (False, -1),
+    net_rips {net: max_rips} of the nets whose NSET has a rip budget (bit 3), locked,
+    the set of nets locked there (2.0, spec 18.12: from LOCK op 1 to LOCK op 0, SNAP or
+    RUN), classes (the session's CLSS, a namespace like gridrouter.class_table()'s,
+    or None: 2.0, spec 18.13), net_class {net: (class name, allow_fallback)} of the nets
+    whose NSET class or allow_fallback differs from the default class without fallback,
+    planes (the session's PLNE or None: 2.0, spec 18.14), no_links (the set of nets set
+    use_links=False there, NSET bit 2), fixed (the session's fixed copper, one tuple (kind,
+    net, layer, x0, y0, x1, y1, width, drill) per FIXD in file order, as Router.fixed gives
+    them: 2.0, spec 18.15), reservations ({rid: (net, state)} of the live reservations,
+    state "active" or "used", as Router.reservations gives them: 2.0, spec 18.16), alive
+    {copper_id: chunk}, edges {net: {layer: set of
     ((i,j),(i,j))}}, ewidth {(net, layer, edge): width}, vias {net: set of (i, j)},
     stubs {net: [(layer, x0, y0, x1, y1, w)]}.  edges / ewidth / stubs / vias are
     the union of the live copper items, applied in file order (a later CMIT's width
-    wins on a shared edge).  Every RUN, also a corrupt one, starts a new session
+    wins on a shared edge); edges has an entry for each of the RUN's nl layers.  Every RUN, also a corrupt one, starts a new session
     with no copper; router chunks before the first RUN or after a corrupt RUN
     belong to no usable session and are ignored (spec 6 rules 2 and 3)."""
     chunks = trace.chunks if upto is None else trace.chunks[:upto + 1]
-    run, alive = None, {}
+    run, alive, nsets, locked = None, {}, {}, set()
+    classes, ncls, nrips = None, {}, {}
+    planes, nolinks, fixed = None, set(), []
+    res = _Reservations()
     for ch in chunks:
         if ch.tag == "RUN ":
-            run, alive = ch.data, {}
+            run, alive, nsets, locked = ch.data, {}, {}, set()
+            classes, ncls, nrips = None, {}, {}
+            planes, nolinks, fixed = None, set(), []
+            res = _Reservations()
             continue
         d = ch.data
         if d is None or run is None:
             continue
-        if ch.tag == "CMIT":
+        if ch.tag == "CLSS":
+            classes = d
+        elif ch.tag == "PLNE":
+            planes = d
+        elif ch.tag == "FIXD":
+            via = d.kind == F_VIA
+            fixed.append((FIXD_KINDS[d.kind] if d.kind < len(FIXD_KINDS) else d.kind, d.net,
+                          None if via else d.layer, d.x0, d.y0, d.x1, d.y1, d.width,
+                          d.drill if via else None))
+        elif ch.tag == "LOCK":
+            if d.op == L_LOCK:
+                locked.add(d.net)
+            elif d.op == L_UNLOCK:
+                locked.discard(d.net)
+        elif ch.tag == "SNAP":
+            locked = set()
+            res.snap()
+        elif ch.tag == "RSRV":
+            res.rsrv(d)
+        elif ch.tag == "RLSE":
+            res.live.pop(d.rid, None)
+        elif ch.tag == "NSET":
+            if d.nflags & N_NO_LINKS:
+                nolinks.add(d.net)
+            else:
+                nolinks.discard(d.net)
+            if d.nflags & N_NO_VIA == 0 and d.via_cost == -1:
+                nsets.pop(d.net, None)
+            else:
+                nsets[d.net] = (bool(d.nflags & N_NO_VIA), d.via_cost)
+            if d.nflags & N_MAX_RIPS:
+                nrips[d.net] = d.max_rips
+            else:
+                nrips.pop(d.net, None)
+            if classes is not None and d.cls is not None and 0 <= d.cls < len(classes.names):
+                k, fb = classes.names[d.cls], bool(d.nflags & N_ALLOW_FALLBACK)
+                if k == classes.default and not fb:
+                    ncls.pop(d.net, None)
+                else:
+                    ncls[d.net] = (k, fb)
+        elif ch.tag == "CMIT":
             alive[d.copper_id] = ch
+            if res.live:
+                res.cmit(d.net, d.path)
         elif ch.tag == "VIA " and d.added:
             alive[d.copper_id] = ch
         elif ch.tag == "RIP ":
             for cid in d.removed:
                 alive.pop(cid, None)
-    out = SimpleNamespace(run=run, alive=alive, edges={}, ewidth={}, vias={}, stubs={})
+            if res.live:
+                res.rip(d.net)
+    out = SimpleNamespace(run=run, alive=alive, edges={}, ewidth={}, vias={}, stubs={},
+                          net_settings=nsets, net_rips=nrips, locked=locked, classes=classes,
+                          net_class=ncls, planes=planes, no_links=nolinks, fixed=fixed,
+                          reservations=res.state())
     if run is None:
         return out
     nx, nc = run.nx, run.nx * run.ny
+    nl = getattr(run, "nl", 2)
     for cid in sorted(alive):
         ch = alive[cid]
         d = ch.data
         if ch.tag == "VIA ":
             out.vias.setdefault(d.net, set()).add((d.i, d.j))
             continue
-        edges = out.edges.setdefault(d.net, {0: set(), 1: set()})
+        edges = out.edges.get(d.net)
+        if edges is None:
+            edges = out.edges[d.net] = {layer: set() for layer in range(nl)}
         path = [divmod(c, nc) for c in d.path]
         for k in range(1, len(path)):
             (pl, pidx), (layer, idx) = path[k - 1], path[k]
@@ -1028,15 +1665,16 @@ def replay(trace, upto=None):
 
 
 _ROUTER_TAGS = frozenset(("PAD ", "RECT", "DISC", "VIA ", "SNAP", "GRDS", "RNB ", "RNE ", "SRCH",
-                          "CMIT", "RBLD", "RIP ", "DROP", "ROUT"))
+                          "CMIT", "RBLD", "RIP ", "DROP", "ROUT", "NSET", "LOCK", "CLSS",
+                          "PLNE", "FIXD", "RSRV", "RLSE", "BVIA"))
 
 
 def check(trace, levels=False):
     """Checks a reader SHOULD make (spec 4.1, 6, 10), at the levels of spec 10.
 
     Errors: corrupt chunks, id mismatches, router chunks before the first RUN or
-    in a session whose RUN is corrupt, cells out of range (3.4), a CMIT stub
-    layer > 1, a GRDS whose nc is not the session's, a route_id that names no
+    in a session whose RUN is corrupt, cells out of range (3.4; nl * nc in 2.0,
+    18.6), a CMIT stub layer >= nl, a GRDS whose nc is not the session's, a route_id that names no
     earlier RNB, a VIA with added = 0 and a copper id, and a RIP that lists a
     copper id that does not exist, belongs to an earlier session or was already
     removed.
@@ -1045,7 +1683,16 @@ def check(trace, levels=False):
     END not last, END counts and totals, SNAP not followed by GRDS which = 1,
     RNB / RNE pairing, route_id and ctx not matching the open route_net, other
     chunks inside a route_net, RBLD not followed by its RIPs, DROP not preceded
-    by its SRCH / CMIT, repeat_of and other trace-field inconsistencies, a via
+    by its SRCH / CMIT, repeat_of and other trace-field inconsistencies, a no_via
+    SRCH (2.0) whose path changes layer or that ends at a new via, an NSET with
+    via_cost < -1, an unknown nflags bit or a max_rips of 2^31 or more (or not 0 without
+    bit 3), a LOCK (2.0) with an unknown op or a net
+    outside 0 < net < BLOCK, an RNB, CMIT, VIA, DROP or RIP of a locked net and an RBLD
+    whose nets name a locked net (spec 18.12), the PLNE checks of spec 18.14, a FIXD outside
+    the bounds of spec 18.6 or whose piece id is not the next of the session (18.15), an RSRV,
+    RLSE or BVIA outside the bounds of spec 18.6, an RSRV whose rid is not greater than every
+    earlier one of the session or whose cov holds a cell that is not an anchor, an RLSE of a
+    reservation that is not live or of another net (18.16, 18.17), a via
     cell outside the grid (VIA, CMIT vias; the via still takes its copper id),
     and a RIP removed list that is not strictly ascending or not exactly the
     copper of spec 7.14 (a listed copper id of another net of the session is
@@ -1077,6 +1724,7 @@ def check(trace, levels=False):
     session = -1                            # index of the current session (each RUN starts one)
     run = None                              # its RUN; None before the first RUN or if corrupt
     nx = ny = nc = 0
+    nl = 2                                  # layers of the session (RUN nl in 2.0)
     last_t = -math.inf
     open_route = None
     rnb_net = {}                            # route_id -> net of its RNB
@@ -1085,6 +1733,12 @@ def check(trace, levels=False):
     copper = {}                             # copper_id -> [session, net or None, removed]
     since_snap = {}                         # net -> its unremoved copper ids since SNAP / RUN
     snapped = False
+    locked = set()                          # nets locked now (2.0, 18.12)
+    clss = None                             # the session's CLSS (2.0, 18.13)
+    plne = None                             # the session's PLNE (2.0, 18.14)
+    lbits = 0                               # its links layers
+    npiece = 0                              # FIXD pieces of the session (2.0, 18.15)
+    res = _Reservations()                   # its reservations (2.0, 18.16)
     n_srch = n_rnb = 0
     exp_total = tr_total = 0
     chunks = trace.chunks
@@ -1132,7 +1786,11 @@ def check(trace, levels=False):
             run = d
             nx, ny = (d.nx, d.ny) if d is not None else (0, 0)
             nc = nx * ny
-            srch, since_snap, snapped = {}, {}, False
+            nl = getattr(d, "nl", 2)
+            srch, since_snap, snapped, locked = {}, {}, False, set()
+            clss = plne = None
+            lbits = npiece = 0
+            res = _Reservations()
             if open_route is not None:
                 warn(where, "RUN while route_net %d has no RNE" % open_route)
                 open_route = None
@@ -1148,6 +1806,8 @@ def check(trace, levels=False):
                 continue
         if open_route is not None and tag not in ("SRCH", "RBLD", "RIP ", "CMIT", "RNE "):
             warn(where, "inside route_net %d" % open_route)
+        if locked and tag in ("RNB ", "CMIT", "VIA ", "DROP", "RIP ") and d.net in locked:
+            warn(where, "%s of locked net %d" % (tag.strip(), d.net))
 
         if tag == "SRCH":
             if d.expanded >= 0:
@@ -1156,10 +1816,19 @@ def check(trace, levels=False):
             # src / tgt may hold any value when the search raised (error, 3.4)
             names = ("path", "trace_cell") if d.flags & S_ERROR else \
                 ("src", "tgt", "path", "trace_cell")
+            if hasattr(d, "ban"):
+                names += ("ban",)
             for name in names:
                 a = getattr(d, name)
-                if a and max(a) >= 2 * nc:
+                if a and max(a) >= nl * nc:
                     err(where, "%s cell out of range" % name)
+            for name in ("vban", "seed"):
+                a = getattr(d, name, None)
+                if a and max(a) >= nc:
+                    warn(where, "%s cell out of range" % name)
+            lm = getattr(d, "links_mask", None)
+            if lm and lm & ~lbits:
+                warn(where, "links_mask %#x has a layer without a links entry" % lm)
             if d.trace_cell and len(set(d.trace_cell)) != len(d.trace_cell):
                 warn(where, "a trace cell appears twice")
             route_ref(where, d.route_id)
@@ -1176,13 +1845,23 @@ def check(trace, levels=False):
                     warn(where, "repeat fields differ from search %d" % d.repeat_of)
             if d.ntrace > d.ntrace_total:
                 warn(where, "ntrace > ntrace_total")
+            if clss is not None and getattr(d, "via_plane", 0) >= clss.nplanes:
+                warn(where, "via_plane %d outside the class table" % d.via_plane)
+            if getattr(d, "qflags", 0) & Q_NO_VIA and nc:
+                if d.flags & S_NEW_VIA or len({c // nc for c in d.path}) > 1:
+                    warn(where, "a no_via search %s" % ("ends at a new via" if d.flags & S_NEW_VIA
+                                                        else "changes layer"))
             srch[d.search_id] = d
         elif tag in ("CMIT", "VIA "):
+            if clss is not None:
+                k = d.cls - 1 if tag == "CMIT" else d.cls
+                if k is None or not 0 <= k < len(clss.names):
+                    warn(where, "class %r outside the class table" % (k,))
             if tag == "CMIT":
-                if d.path and max(d.path) >= 2 * nc:
+                if d.path and max(d.path) >= nl * nc:
                     err(where, "path cell out of range")
-                if any(s[0] > 1 for s in d.stubs):
-                    err(where, "stub layer > 1")
+                if any(s[0] >= nl for s in d.stubs):
+                    err(where, "stub layer %s" % ("> 1" if nl == 2 else ">= %d" % nl))
                 out_of_grid = [v for v in d.vias if not (0 <= v[0] < nx and 0 <= v[1] < ny)]
                 if out_of_grid:
                     warn(where, "via cell %r outside the grid" % (tuple(out_of_grid[0]),))
@@ -1193,6 +1872,8 @@ def check(trace, levels=False):
                 warn(where, "via cell (%d, %d) outside the grid" % (d.i, d.j))
             if tag == "CMIT" or d.added:
                 since_snap.setdefault(d.net, set()).add(d.copper_id)
+            if tag == "CMIT" and res.live:
+                res.cmit(d.net, d.path)
             route_ref(where, d.route_id)
         elif tag == "RNB ":
             if open_route is not None:
@@ -1215,11 +1896,123 @@ def check(trace, levels=False):
             nxt = chunks[k + 1] if k + 1 < len(chunks) else None
             if nxt is not None and (nxt.tag != "GRDS" or nxt.data is None or nxt.data.which != 1):
                 warn(where, "not followed by GRDS which = 1")
-            since_snap, snapped = {}, True
+            since_snap, snapped, locked = {}, True, set()
+            res.snap()
         elif tag == "GRDS":
             if d.nc != nc:
                 err(where, "nc %d != %d" % (d.nc, nc))
+        elif tag == "NSET":
+            if d.via_cost < -1:
+                warn(where, "via_cost %d < -1" % d.via_cost)
+            known = N_NO_VIA | N_MAX_RIPS | (N_ALLOW_FALLBACK if clss is not None else 0) | \
+                (N_NO_LINKS if lbits else 0)
+            if d.nflags & ~known:
+                warn(where, "unknown nflags bits %#x" % (d.nflags & ~known))
+            if d.max_rips >= 1 << 31:
+                warn(where, "max_rips %d >= 2^31" % d.max_rips)
+            elif d.max_rips and not d.nflags & N_MAX_RIPS:
+                warn(where, "max_rips %d without nflags bit 3" % d.max_rips)
+            if clss is not None and (d.cls is None or not 0 <= d.cls < len(clss.names)):
+                warn(where, "class %r outside the class table" % (d.cls,))
+        elif tag == "CLSS":
+            if clss is not None:
+                warn(where, "a second CLSS in the session")
+            clss = d
+        elif tag == "PLNE":
+            if plne is not None:
+                warn(where, "a second PLNE in the session")
+            plne = d
+            nk = len(clss.names) if clss is not None else 2
+            if d.nkind != nk:
+                err(where, "nkind %d, the session has %d" % (d.nkind, nk))
+            modes = getattr(run, "layer_mode", None) or []
+            lbits = 0
+            for e in d.entries:
+                if not 0 <= e.layer < nl:
+                    err(where, "entry layer %d outside the %d layers" % (e.layer, nl))
+                    continue
+                if e.eflags & E_LINKS:
+                    lbits |= 1 << e.layer
+                if e.layer < len(modes) and bool(e.eflags & E_LINKS) != (modes[e.layer] == 1):
+                    warn(where, "layer %d: the links bit disagrees with the RUN layer mode"
+                         % e.layer)
+                if e.eflags & E_PLANE and not 0 < e.plane_net < BLOCK:
+                    warn(where, "plane net %d outside 0 < net < BLOCK" % e.plane_net)
+                if e.eflags & E_PLANE and (e.neck_hi2 < e.neck_lo2 or
+                                           (e.neck_hi2 and not e.neck_lo2)):
+                    warn(where, "layer %d: neck levels %d .. %d" % (e.layer, e.neck_lo2,
+                                                                   e.neck_hi2))
+        elif tag == "FIXD":
+            if not 0 < d.net < BLOCK:
+                warn(where, "net %d outside 0 < net < BLOCK" % d.net)
+            if d.piece != npiece:
+                warn(where, "piece %d, expected %d" % (d.piece, npiece))
+            npiece += 1
+            if d.kind == F_SEGMENT:
+                if not 0 <= d.layer < nl:
+                    warn(where, "segment layer %d outside the %d layers" % (d.layer, nl))
+            elif d.kind == F_VIA:
+                if d.layer != -1:
+                    warn(where, "via layer %d, not -1" % d.layer)
+                if not 0 < d.drill < d.width:
+                    warn(where, "via drill %g outside 0 < drill < width %g" % (d.drill, d.width))
+            else:
+                warn(where, "unknown kind %d" % d.kind)
+            if not d.width > 0:
+                warn(where, "width %g is not > 0" % d.width)
+            if d.cls != -1 and (clss is None or not 0 <= d.cls < len(clss.names)):
+                warn(where, "class %d outside the class table" % d.cls)
+        elif tag == "RSRV":
+            if not 0 < d.net < BLOCK:
+                warn(where, "net %d outside 0 < net < BLOCK" % d.net)
+            if d.rid <= res.last:
+                warn(where, "rid %d is not greater than %d" % (d.rid, res.last))
+            if d.rflags & ~(R_USED | R_SNAPPED):
+                warn(where, "unknown rflags bits %#x" % (d.rflags & ~(R_USED | R_SNAPPED)))
+            nlev = getattr(run, "nlev", 2)
+            if d.kind == 0:
+                if len(d.rad) != nlev or any(not 0 <= v <= 255 for v in d.rad):
+                    warn(where, "radii %r: %d radii from 0 to 255 expected" % (d.rad, nlev))
+            elif d.kind == 1:
+                i0, j0, i1, j1 = d.box
+                if d.rad or d.layers >> nl or not (0 <= i0 <= i1 < nx and 0 <= j0 <= j1 < ny):
+                    warn(where, "area layers %#x, box %r or radii outside the bounds"
+                         % (d.layers, d.box))
+            else:
+                warn(where, "unknown kind %d" % d.kind)
+            for name in ("cells", "anchors", "cov"):
+                a = getattr(d, name)
+                if a and max(a) >= nl * nc:
+                    warn(where, "%s cell out of range" % name)
+            if set(d.cov) - set(d.anchors):
+                warn(where, "a cov cell is not an anchor")
+            res.rsrv(d)
+        elif tag == "RLSE":
+            x = res.live.pop(d.rid, None)
+            if x is None:
+                warn(where, "reservation %d is not live" % d.rid)
+            elif x.net != d.net:
+                warn(where, "net %d, reservation %d is of net %d" % (d.net, d.rid, x.net))
+        elif tag == "BVIA":
+            if not (0 < d.net < BLOCK or d.net == BLOCK):
+                warn(where, "net %d outside 0 < net <= BLOCK" % d.net)
+            i0, j0, i1, j1 = d.box
+            if not 1 <= d.nplanes <= MAX_PLANES or not (0 <= i0 <= i1 < nx and 0 <= j0 <= j1 < ny):
+                warn(where, "nplanes %d or box %r outside the bounds" % (d.nplanes, d.box))
+        elif tag == "LOCK":
+            if not 0 < d.net < BLOCK:
+                warn(where, "net %d outside 0 < net < BLOCK" % d.net)
+            if d.op == L_LOCK:
+                locked.add(d.net)
+            elif d.op == L_UNLOCK:
+                locked.discard(d.net)
+            else:
+                warn(where, "unknown op %d" % d.op)
         elif tag == "RBLD":
+            bad = sorted({n for n in d.nets if n in locked})
+            if bad:
+                warn(where, "names locked net%s %s" % ("s" if len(bad) > 1 else "",
+                                                       ", ".join(map(str, bad))))
             want = [n for n in d.nets if n != -1]
             got = []
             for c in chunks[k + 1:k + 1 + len(want)]:
@@ -1258,6 +2051,8 @@ def check(trace, levels=False):
                 if live != removed:
                     warn(where, "removed %r, expected %r" % (removed, live))
                 since_snap.pop(d.net, None)
+            if res.live:
+                res.rip(d.net)
         elif tag == "DROP":
             j = k - 1
             seen = []
@@ -1266,8 +2061,12 @@ def check(trace, levels=False):
                 seen.append(chunks[j].tag)
                 j -= 1
             seen.reverse()
-            ok = seen in (["SRCH", "CMIT"], ["SRCH", "SRCH", "CMIT"]) if d.ok == 1 else \
-                (len(seen) in (0, 1, 2) and "CMIT" not in seen)
+            if plne is not None:            # refused paths are searched again (18.14)
+                ok = (seen[-1:] == ["CMIT"] and len(seen) > 1 and "CMIT" not in seen[:-1]) \
+                    if d.ok == 1 else "CMIT" not in seen
+            else:
+                ok = seen in (["SRCH", "CMIT"], ["SRCH", "SRCH", "CMIT"]) if d.ok == 1 else \
+                    (len(seen) in (0, 1, 2) and "CMIT" not in seen)
             if not ok:
                 warn(where, "preceded by %r" % seen)
         elif tag == "END ":
@@ -1321,7 +2120,10 @@ def summary(trace):
             s.runs += 1
         elif ch.tag == "END ":
             end = d
+    run = next((ch.data for ch in reversed(trace.chunks) if ch.tag == "RUN " and ch.data), None)
+    layers = "no RUN" if run is None else "%d layers: %s" % (run.nl, ", ".join(run.layer_name))
     return dict(size=trace.size, complete=trace.complete, chunks=len(trace.chunks), counts=counts,
+                format=trace.header.major if trace.header is not None else None, layers=layers,
                 runs=s.runs, searches=s.searches, found=s.found, search_errors=s.errors,
                 repeats=s.repeats, expanded=s.expanded, trace_entries=s.trace_entries,
                 trace_total=s.trace_total, named_nets=len(s.nets), route_net_calls=s.rnb,
@@ -1337,21 +2139,33 @@ def _describe(ch):
         return ch.error or "(unknown tag, skipped)"
     tag = ch.tag
     if tag == "RUN ":
-        return "%dx%d nd=%d cell=%g via_cost=%d max_rips=%d producer=%r" % (
+        text = "%dx%d nd=%d cell=%g via_cost=%d max_rips=%d producer=%r" % (
             d.nx, d.ny, d.nd, d.cell, d.via_cost, d.max_rips, d.producer)
+        if hasattr(d, "layer_mode"):        # 2.0
+            text += " nl=%d nlev=%d layers %s" % (d.nl, d.nlev, ", ".join(
+                "%s(%s)" % (n, LAYER_MODES[m] if m < len(LAYER_MODES) else m)
+                for n, m in zip(d.layer_name, d.layer_mode)))
+        return text
     if tag == "NETS":
         return "%d names" % len(d.entries)
     if tag == "PAD ":
-        return "net %d layers %d (%g, %g)" % (d.net, d.layers, d.cx, d.cy)
+        return "net %d layers %d (%g, %g)%s%s" % (
+            d.net, d.layers, d.cx, d.cy, "" if d.cls is None else " class %d" % d.cls,
+            " allow_vias" if d.pflags & P_ALLOW_VIAS else "")
     if tag == "RECT":
         return "op %d net %d layers %d (%g, %g)-(%g, %g)" % (d.op, d.net, d.layers, d.x0, d.y0,
                                                               d.x1, d.y1)
     if tag == "DISC":
         return "net %d layer %d (%d, %d) r %d/%d" % (d.net, d.layer, d.i, d.j, d.r_t, d.r_w)
     if tag == "VIA ":
-        return "copper %s net %d (%d, %d) added %d" % (
-            "-" if d.copper_id == NONE32 else d.copper_id, d.net, d.i, d.j, d.added)
+        return "copper %s net %d (%d, %d) added %d%s" % (
+            "-" if d.copper_id == NONE32 else d.copper_id, d.net, d.i, d.j, d.added,
+            "" if d.cls is None else " class %d" % d.cls)
     if tag == "GRDS":
+        if hasattr(d, "grids") and hasattr(d, "nl"):        # 2.0
+            return "which %d nc %d nl %d nlev %d label %r%s" % (
+                d.which, d.nc, d.nl, d.nlev, d.label,
+                " planes %d" % (1 + len(d.planes)) if d.planes else "")
         return "which %d nc %d label %r" % (d.which, d.nc, d.label)
     if tag == "RNB ":
         return "route %d net %d %r %d pads%s" % (d.route_id, d.net, d.name, len(d.pads),
@@ -1364,12 +2178,32 @@ def _describe(ch):
                  "trace")
         fl = ",".join(n for k, n in enumerate(names) if d.flags >> k & 1)
         rep = "" if d.repeat_of == NONE32 else " repeat_of %d" % d.repeat_of
+        if hasattr(d, "fixed_len"):         # 2.0: the query
+            q = [" level %d via_level %d" % (d.level, d.via_level)]
+            if d.layer_mask != NONE32:
+                q.append(" mask %#x" % d.layer_mask)
+            if d.via_cost >= 0:
+                q.append(" via_cost %d" % d.via_cost)
+            if d.max_expand:
+                q.append(" max_expand %d" % d.max_expand)
+            if d.nban:
+                q.append(" bans %d" % d.nban)
+            if d.qflags & Q_NO_VIA:
+                q.append(" no_via")
+            if d.via_plane:
+                q.append(" via_plane %d" % d.via_plane)
+            if getattr(d, "links_mask", None) is not None:      # PLNE sessions (18.14)
+                q.append(" links %#x seeds %d via_bans %d" % (d.links_mask, d.nseed, d.nvban))
+            st = {0: "exhausted", 1: "found", 2: "max_cost", 3: "max_expand", NONE32: "error"}
+            q.append(" status %s" % st.get(d.status, d.status))
+            rep += "".join(q)
         return "search %d net %d ctx %d [%s] cost %d expanded %d path %d trace %d/%d%s" % (
             d.search_id, d.net, d.ctx, fl, d.cost, d.expanded, d.npath, d.ntrace, d.ntrace_total,
             rep)
     if tag == "CMIT":
-        return "copper %d net %d ctx %d path %d stubs %d vias %d w %g" % (
-            d.copper_id, d.net, d.ctx, len(d.path), len(d.stubs), len(d.vias), d.width_mm)
+        return "copper %d net %d ctx %d path %d stubs %d vias %d w %g%s" % (
+            d.copper_id, d.net, d.ctx, len(d.path), len(d.stubs), len(d.vias), d.width_mm,
+            " class %d" % (d.cls - 1) if d.cls else "")
     if tag == "RBLD":
         return "route %s drop %r nets %r" % ("-" if d.route_id == NONE32 else d.route_id, d.names,
                                              d.nets)
@@ -1379,6 +2213,48 @@ def _describe(ch):
         return "net %d %r pad %r ok %d" % (d.net, d.name, d.pad_label, d.ok)
     if tag == "MARK":
         return "%s %r" % ("phase" if d.level == 0 else "note", d.text)
+    if tag == "NSET":
+        text = "net %d%s via_cost %d" % (d.net, " no_via" if d.nflags & N_NO_VIA else "",
+                                         d.via_cost)
+        if d.nflags & N_MAX_RIPS:
+            text += " max_rips %d" % d.max_rips
+        if d.nflags & N_NO_LINKS:
+            text += " no_links"
+        if d.cls is not None:
+            text += " class %d%s" % (d.cls, " allow_fallback" if d.nflags & N_ALLOW_FALLBACK
+                                     else "")
+        return text
+    if tag == "CLSS":
+        return "%d classes (default %r), %d levels, %d via sizes: %s" % (
+            len(d.names), d.default, d.nlev, d.nplanes, ", ".join(
+                "%s %g/%g" % (n, d.cls[n]["track"], d.cls[n]["clearance"]) for n in d.names))
+    if tag == "PLNE":
+        return "link_retries %d; " % d.link_retries + "; ".join(
+            "layer %d%s%s" % (e.layer, " links %g mm" % e.link_max if e.eflags & E_LINKS else "",
+                              " plane of net %d neck %g mm" % (e.plane_net, e.min_neck)
+                              if e.eflags & E_PLANE else "") for e in d.entries)
+    if tag == "FIXD":
+        k = FIXD_KINDS[d.kind] if d.kind < len(FIXD_KINDS) else "kind %d" % d.kind
+        if d.kind == F_VIA:
+            return "piece %d net %d via at (%g, %g) %g / %g" % (d.piece, d.net, d.x0, d.y0,
+                                                               d.width, d.drill)
+        return "piece %d net %d %s layer %d (%g, %g) - (%g, %g) w %g" % (
+            d.piece, d.net, k, d.layer, d.x0, d.y0, d.x1, d.y1, d.width)
+    if tag == "RSRV":
+        k = RSRV_KINDS[d.kind] if d.kind < len(RSRV_KINDS) else "kind %d" % d.kind
+        what = ("%d cells, radii %s" % (len(d.cells), d.rad)) if d.kind == 0 else \
+            ("layers %#x box %r" % (d.layers, d.box))
+        return "reservation %d net %d %s: %s, %d anchors%s" % (
+            d.rid, d.net, k, what, len(d.anchors), " (used)" if d.rflags & R_USED else "")
+    if tag == "RLSE":
+        return "reservation %d net %d released" % (d.rid, d.net)
+    if tag == "BVIA":
+        return "no vias in cells %r on %d plane%s%s" % (
+            d.box, d.nplanes, "s" if d.nplanes != 1 else "",
+            "" if d.net == BLOCK else " for net %d" % d.net)
+    if tag == "LOCK":
+        return "net %d %s" % (d.net, {L_LOCK: "lock", L_UNLOCK: "unlock"}.get(d.op,
+                                                                             "op %d" % d.op))
     if tag == "ROUT":
         return "%d segments, %d vias" % (len(d.segs), len(d.vias))
     if tag == "BRD ":
@@ -1431,6 +2307,8 @@ def _main(argv):
     print("chunks:          %d" % s["chunks"])
     for tag in sorted(s["counts"]):
         print("    %-6r %d" % (tag, s["counts"][tag]))
+    if s["format"] == 2:
+        print("format:          2.0, %s" % s["layers"])
     print("router sessions: %d" % s["runs"])
     print("searches:        %d (%d found a path, %d raised, %d repeats)" % (
         s["searches"], s["found"], s["search_errors"], s["repeats"]))

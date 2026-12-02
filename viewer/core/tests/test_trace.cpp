@@ -837,14 +837,81 @@ TEST(unsupported_major_version_is_rejected) {
     }
     CHECK(threw);
     CHECK(msg.find("2.0") != std::string::npos);
+    CHECK_EQ(msg, std::string(rvtest::kV2Refusal)); // M4: the plain reason
     synth::Writer w0(1.0, 0, 9, 0);
     threw = false;
+    msg.clear();
     try {
         (void)open_bytes(w0.out);
-    } catch (const rv::UnsupportedVersion &) {
+    } catch (const rv::UnsupportedVersion &e) {
         threw = true;
+        msg = e.what();
     }
     CHECK(threw);
+    // other majors keep the generic message
+    CHECK_EQ(msg, std::string("trace format version 0.9 is not supported: this reader reads version 1.x"));
+}
+
+// --- M4: format 2.0 is refused with a plain reason ---------------------------
+
+namespace {
+
+std::string refusal(const std::vector<unsigned char> &bytes) {
+    try {
+        (void)open_bytes(bytes);
+    } catch (const rv::UnsupportedVersion &e) {
+        return e.what();
+    }
+    return "(accepted)";
+}
+
+} // namespace
+
+TEST(format_2_worked_example_is_refused_plainly) {
+    const std::vector<unsigned char> b = rvtest::spec_v2_example();
+    CHECK_EQ(b.size(), 416u);
+    CHECK_EQ(refusal(b), std::string(rvtest::kV2Refusal));
+    // the header alone, or only the header's first 12 bytes, says the same
+    CHECK_EQ(refusal(std::vector<unsigned char>(b.begin(), b.begin() + 24)), std::string(rvtest::kV2Refusal));
+    CHECK_EQ(refusal(std::vector<unsigned char>(b.begin(), b.begin() + 12)), std::string(rvtest::kV2Refusal));
+    // a later 2.x minor names its version
+    std::vector<unsigned char> m = b;
+    m[10] = 3;
+    CHECK_EQ(refusal(m), std::string("this trace uses format 2.3 (more than two router layers, net classes or "
+                                     "newer router features), which this viewer does not read yet; it reads "
+                                     "format 1 traces"));
+    // major 3 keeps the generic message
+    m = b;
+    m[8] = 3;
+    CHECK_EQ(refusal(m), std::string("trace format version 3.0 is not supported: this reader reads version 1.x"));
+}
+
+TEST(format_2_refused_while_the_header_arrives) {
+    // A file that grows from nothing: the plain reason as soon as the major
+    // is there; afterwards the trace stays failed with that reason.
+    const std::vector<unsigned char> b = rvtest::spec_v2_example();
+    auto data = std::make_shared<std::vector<unsigned char>>(b.begin(), b.begin() + 8);
+    auto t = rvtest::open_shared(data);
+    CHECK(!t->header_complete());
+    CHECK(!t->failed());
+    data->assign(b.begin(), b.end());
+    std::string msg;
+    try {
+        t->refresh();
+    } catch (const rv::UnsupportedVersion &e) {
+        msg = e.what();
+    }
+    CHECK_EQ(msg, std::string(rvtest::kV2Refusal));
+    CHECK(t->failed());
+    CHECK_EQ(t->failure(), std::string(rvtest::kV2Refusal));
+    CHECK_EQ(t->chunks().size(), 0u);
+    msg.clear();
+    try {
+        t->refresh();
+    } catch (const rv::FormatError &e) {
+        msg = e.what();
+    }
+    CHECK_EQ(msg, std::string(rvtest::kV2Refusal));
 }
 
 TEST(higher_minor_version_and_appended_fields_are_accepted) {

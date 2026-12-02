@@ -10,12 +10,18 @@ it starts, gridrouter.Router is replaced by a subclass of
 gridrouter.recorder.TracedRouter that
 
   * asserts the trace invariants on every search (check=True);
-  * attaches a Recorder writing to a temporary file as soon as it is built;
+  * attaches a Recorder writing to a temporary file as soon as it is built
+    (trace format 1.0, or 2.0 for a router 1.0 cannot describe: more than two
+    layers, a layer mode other than route, an asymmetric layer_cost; always
+    2.0 in the files of MAJOR2, which use per-net settings, locks, net classes, links
+    layers, fixed copper, reservations or block_vias, refused by 1.0);
   * when it is freed (or at the end of the file), closes the recorder, reads
     the file back and checks it: no corrupt chunk, END present,
     tracefile.check() clean, the replayed copper (spec section 8) equal to
-    the router's edges, vias, stubs and edge widths, END's failures and rip
-    count equal to the router's.
+    the router's edges, vias, stubs and edge widths, the replayed fixed copper
+    (spec 18.15), reservations (spec 18.16) and per-net rip budgets (spec 18.11)
+    equal to the router's, END's
+    failures and rip count equal to the router's.
 
 So every test of the suite also tests the recorder, and the suite's own
 assertions (identical to the oracle, rip-up identical to a fresh router, ...)
@@ -30,7 +36,14 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FILES = ["test_api.py", "test_search.py", "test_ripup.py", "test_kicad_emit.py"]
+FILES = ["test_api.py", "test_search.py", "test_ripup.py", "test_kicad_emit.py",
+         "test_layers.py", "test_novia.py", "test_netopts.py", "test_lock_reserve.py",
+         "test_classes.py", "test_links.py", "test_fixed.py", "test_escape.py",
+         "test_reports.py"]
+# set_net / no_via / max_rips, lock, net classes, add_pad(allow_vias=True), links layers, fixed
+# copper, reservations, block_vias: format 2.0 only
+MAJOR2 = {"test_novia.py", "test_netopts.py", "test_lock_reserve.py", "test_classes.py",
+          "test_links.py", "test_fixed.py", "test_escape.py", "test_reports.py"}
 
 
 def parent():
@@ -62,7 +75,7 @@ def child(name):
     sys.path.insert(0, HERE)
     import gridrouter
     from gridrouter import tracefile as tf
-    from gridrouter.recorder import Recorder, TracedRouter
+    from gridrouter.recorder import Recorder, TracedRouter, format_major, _failed_pair
 
     tmpdir = os.environ.get("GRIDROUTER_TRACED_TMP") or tempfile.mkdtemp()
     counter = itertools.count()
@@ -88,8 +101,13 @@ def child(name):
         path = r._gate_path
         try:
             want = state_of(r)
-            failed = [(str(a), str(b)) for a, b in r.failed]
+            failed = [_failed_pair(f) for f in r.failed]
             rips = r.rips
+            w = r._gate_rec._w
+            if not r._gate_rec.closed and w.f.closed:
+                # freed by the cycle collector (router <-> recorder): its file object may be
+                # finalized before the router; every chunk is flushed, so append the END
+                w.f = open(path, "ab")
             r._gate_rec.close()
             tr = tf.read_trace(path)
             probs = list(tr.errors) + tf.check(tr)
@@ -99,6 +117,22 @@ def child(name):
             for k, what in enumerate(("edges", "vias", "stubs", "edge widths")):
                 if got[k] != want[k]:
                     probs.append("replayed %s differ from the router's" % what)
+            st = tf.replay(tr)
+            if st.fixed != r.fixed:
+                probs.append("replayed fixed copper differs from the router's")
+            if st.reservations != r.reservations:
+                probs.append("replayed reservations %r differ from the router's %r"
+                             % (st.reservations, r.reservations))
+            ct = getattr(r, "_ct", None)
+            if (st.classes is None) != (ct is None) or \
+                    (ct is not None and (st.classes.names != ct.names or st.net_class != {
+                        n: (s["cls"], s["allow_fallback"]) for n, s in r._netopts.items()
+                        if (s["cls"], s["allow_fallback"]) != (ct.default, False)})):
+                probs.append("replayed classes / net classes differ from the router's")
+            want_rips = {n: s["max_rips"] for n, s in r._netopts.items() if s["max_rips"] >= 0}
+            if st.net_rips != want_rips:
+                probs.append("replayed rip budgets %r differ from the router's %r"
+                             % (st.net_rips, want_rips))
             end = [c.data for c in tr.chunks if c.tag == "END "]
             if end and (end[0].failed != failed or end[0].rips != rips):
                 probs.append("END failures / rips differ from the router's")
@@ -123,7 +157,9 @@ def child(name):
             super().__init__(*args, **kw)
             self._gate_path = os.path.join(tmpdir, "%s.%d.%d.grtrace" % (
                 os.path.splitext(name)[0], os.getpid(), next(counter)))
-            self._gate_rec = Recorder(self._gate_path)
+            # format 1.0 for the 2-layer router, 2.0 for what 1.0 cannot describe
+            major = 2 if name in MAJOR2 else format_major(self)
+            self._gate_rec = Recorder(self._gate_path, major=major)
             self._gate_rec.attach(self)
             self._gate_done = False
             live.add(self)

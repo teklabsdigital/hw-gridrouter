@@ -30,6 +30,25 @@ def grids(r):
     return [list(r.T[0]), list(r.T[1]), list(r.W[0]), list(r.W[1]), list(r.novia)]
 
 
+def grids_ml(r):
+    """Every value grid, level by level, layer by layer, then novia: a C router (any number
+    of layers and levels) or a ref_router_ml oracle."""
+    g = r.grid if hasattr(r, "grid") else r._grid
+    return [list(x) for lev in g for x in lev] + [list(r.novia)]
+
+
+def first_diff_ml(a, b, nx, nl):
+    """first_diff for grids_ml lists: the first differing cell, named level / layer."""
+    for g, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            k = next(k for k in range(len(x)) if x[k] != y[k])
+            name = "novia" if g == len(a) - 1 else "level %d layer %d" % divmod(g, nl)
+            return "%s cell (%d,%d): %r != %r" % (name, k % nx, k // nx, x[k], y[k])
+    if len(a) != len(b):
+        return "%d grids != %d grids" % (len(a), len(b))
+    return None
+
+
 def bookkeeping(r):
     ew = r.ewidth
     return ({n: {l: set(s) for l, s in d.items()} for n, d in r.edges.items() if any(d.values())},

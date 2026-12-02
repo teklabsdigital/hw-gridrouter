@@ -420,6 +420,13 @@ void Trace::read_header(std::uint64_t size) {
         if (major != 1) {
             std::string v = std::to_string(major);
             if (have >= 12) v += "." + std::to_string(get_u16(h + 10));
+            // M4: major 2 is the router's own newer format (TRACE_FORMAT.md
+            // 18): say so plainly. Other majors keep the generic message.
+            if (major == 2)
+                throw UnsupportedVersion("this trace uses format " + v +
+                                         " (more than two router layers, net classes or newer"
+                                         " router features), which this viewer does not read"
+                                         " yet; it reads format 1 traces");
             throw UnsupportedVersion("trace format version " + v +
                                      " is not supported: this reader reads version 1.x");
         }

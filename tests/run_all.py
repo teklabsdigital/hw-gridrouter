@@ -9,7 +9,10 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = ["test_api.py", "test_search.py", "test_ripup.py", "test_kicad_emit.py", "test_trace.py",
-         "test_kicad_trace.py"]
+         "test_kicad_trace.py", "test_reports.py", "test_novia.py", "test_stackup.py",
+         "test_ref_ml.py", "test_search_ml.py", "test_force_ml.py", "test_layers.py",
+         "test_netopts.py", "test_lock_reserve.py", "test_classes.py", "test_links.py",
+         "test_fixed.py", "test_escape.py"]
 
 failed = []
 for f in FILES:

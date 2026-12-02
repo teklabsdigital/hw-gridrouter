@@ -20,11 +20,72 @@ What the format cannot express is skipped and counted in the returned stats
 Standard library only (plus the pcbnew passed in), Python 3.9 compatible.
 """
 import math
+import numbers
 import time
 
 from gridrouter import tracefile as tf
 
-__all__ = ["dump_board", "board_writer"]
+__all__ = ["dump_board", "board_writer", "flatten_stackup"]
+
+
+def _number(x, what, item, allow_none=False):
+    if allow_none and x is None:
+        return
+    if isinstance(x, bool) or not isinstance(x, numbers.Real) or not math.isfinite(x):
+        raise ValueError("stackup item %s: %s must be a finite number, not %r" % (item, what, x))
+    if x < 0:
+        raise ValueError("stackup item %s: %s must not be negative, not %r" % (item, what, x))
+
+
+def flatten_stackup(stackup):
+    """The stackup as the flat list dump_board writes: [(name, thickness_mm[, er])].
+
+    stackup: a list, top to bottom, of
+      - (name, thickness_mm) or (name, thickness_mm, er): one layer, kept as it is
+        (the same tuple object);
+      - (name, [(sub_name, thickness_mm, er), ...]): a dielectric made of several
+        sub-layers (prepreg plies, say), written as one item per sub-layer named
+        "<name> <sub_name>".  A sub-layer may leave out er.
+    None gives [].  Names are strings; thickness and er are finite numbers >= 0
+    (er may be None).  Anything else raises ValueError naming the item."""
+    if stackup is None:
+        return []
+    if not isinstance(stackup, (list, tuple)):
+        raise ValueError("stackup must be a list of (name, thickness_mm[, er]) items, not %r"
+                         % (stackup,))
+    out = []
+    for k, item in enumerate(stackup):
+        where = "%d (%r)" % (k, item)
+        if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
+            raise ValueError("stackup item %s: expected (name, thickness_mm[, er]) or "
+                             "(name, [(sub_name, thickness_mm, er), ...])" % where)
+        name = item[0]
+        if not isinstance(name, str):
+            raise ValueError("stackup item %s: the name must be a string" % where)
+        if isinstance(item[1], (list, tuple)):
+            subs = item[1]
+            if len(item) != 2:
+                raise ValueError("stackup item %s: a dielectric with sub-layers takes no er of "
+                                 "its own; give er per sub-layer" % where)
+            if not subs:
+                raise ValueError("stackup item %s: the sub-layer list is empty" % where)
+            for s, sub in enumerate(subs):
+                swhere = "%s, sub-layer %d (%r)" % (where, s, sub)
+                if not isinstance(sub, (list, tuple)) or len(sub) not in (2, 3):
+                    raise ValueError("stackup item %s: expected (sub_name, thickness_mm, er)"
+                                     % swhere)
+                if not isinstance(sub[0], str):
+                    raise ValueError("stackup item %s: the sub-layer name must be a string" % swhere)
+                _number(sub[1], "the thickness", swhere)
+                if len(sub) == 3:
+                    _number(sub[2], "er", swhere, allow_none=True)
+                out.append(("%s %s" % (name, sub[0]),) + tuple(sub[1:]))
+        else:
+            _number(item[1], "the thickness", where)
+            if len(item) == 3:
+                _number(item[2], "er", where, allow_none=True)
+            out.append(item)
+    return out
 
 
 def _llround(x):
@@ -350,6 +411,7 @@ class _Dump:
 def board_writer(board, pcbnew, label, origin=None, stackup=None, max_error=None):
     """(tracefile.BoardWriter, stats) for board, without writing anything.  See dump_board."""
     t0 = time.perf_counter()
+    stackup = flatten_stackup(stackup)      # before anything is read: a bad stackup raises first
     d = _Dump(board, pcbnew, label, origin, stackup, max_error)
     bw = d.run()
     stats = dict(label=label, seconds=time.perf_counter() - t0, layers=len(bw.layers),
@@ -362,10 +424,13 @@ def dump_board(recorder, board, pcbnew, label, origin=None, stackup=None, max_er
     """Write one BRD chunk of a pcbnew BOARD through recorder (a gridrouter.recorder.Recorder).
 
     label: "placed", "final" or any text; origin: board position of router cell (0, 0)
-    in mm, as given to Recorder.attach (copied into the chunk as nm); stackup: [(name,
-    thickness_mm[, er])] top to bottom (pcbnew does not expose the stackup to Python);
-    max_error: chord error in nm for arcs, circles, text and pad shapes (default: the
-    board's own maximum error setting).
+    in mm, as given to Recorder.attach (copied into the chunk as nm); stackup: top to
+    bottom (pcbnew does not expose the stackup to Python), a list of (name,
+    thickness_mm[, er]) layers, where a dielectric may instead be (name, [(sub_name,
+    thickness_mm, er), ...]): it is written as one item per sub-layer, named
+    "<name> <sub_name>" (see flatten_stackup; a malformed stackup raises ValueError
+    before anything is written); max_error: chord error in nm for arcs, circles, text
+    and pad shapes (default: the board's own maximum error setting).
 
     Read-only on the board.  Returns a dict of statistics: counts of what was written,
     "skipped" (board content the format cannot express, by kind), "approximated",

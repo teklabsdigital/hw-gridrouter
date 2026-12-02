@@ -70,6 +70,28 @@ TEST(api_open_errors) {
     CHECK(std::string(rv_last_error(g.s)).find("2.1") != std::string::npos);
 }
 
+TEST(api_refuses_format_2_with_a_plain_reason) {
+    // M4: the 2.0 worked example of TRACE_FORMAT.md 18.10.
+    rvtest::TempDir dir;
+    CHECK(dir.ok());
+    const std::string path = dir.path("v2.grtrace");
+    CHECK(synth::write_file(path, rvtest::spec_v2_example()));
+    SessionGuard g;
+    CHECK_EQ(rv_open(g.s, path.c_str()), RV_E_UNSUPPORTED);
+    CHECK_STREQ(rv_last_error(g.s), rvtest::kV2Refusal);
+    rv_trace_info info;
+    CHECK_EQ(rv_info(g.s, &info), RV_E_INVALID_ARGUMENT); // nothing open
+    CHECK_EQ(rv_open_ex(g.s, path.c_str(), RV_OPEN_WAIT | RV_OPEN_LIVE), RV_E_UNSUPPORTED);
+    CHECK_STREQ(rv_last_error(g.s), rvtest::kV2Refusal);
+    // a major-3 file keeps the generic message
+    std::vector<unsigned char> b = rvtest::spec_v2_example();
+    b[8] = 3;
+    const std::string v3 = dir.path("v3.grtrace");
+    CHECK(synth::write_file(v3, b));
+    CHECK_EQ(rv_open(g.s, v3.c_str()), RV_E_UNSUPPORTED);
+    CHECK_STREQ(rv_last_error(g.s), "trace format version 3.0 is not supported: this reader reads version 1.x");
+}
+
 TEST(api_reads_the_sample) {
     rvtest::TempDir dir;
     CHECK(dir.ok());

@@ -12,6 +12,7 @@ trace inspector viewer/build/rvdump exists, the dumped file is also read with it
 import math
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -467,4 +468,9 @@ class Unfilled(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    _res = unittest.main(verbosity=2, exit=False).result
+    # pcbnew's SWIG objects can crash KiCad's Python in its final garbage collection
+    # (SIGSEGV in Py_FinalizeEx after the work is done): flush and leave without it
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0 if _res.wasSuccessful() else 1)

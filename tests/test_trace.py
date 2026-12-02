@@ -21,6 +21,23 @@
    SNAP, corrupt RUN, id resynchronisation, error searches with bad cells, vias
    outside the grid, RIP of another net's copper; check()'s errors and
    warnings and the check command's exit status.
+7. Format 2.0 (spec section 18): the worked example of 18.10 byte for byte,
+   round trip of every chunk, a longer SRCH fixed part, corrupt RUN / GRDS;
+   4-layer recordings replayed after every route_net with check() clean;
+   the major-1 refusals; END with longer failed entries; a 1.0 recording of
+   the default router byte for byte as on main (time fields zeroed); per-net
+   settings (NSET, the no_via / via_cost of each SRCH), their replay and checks,
+   and their refusal by a major-1 recorder; locks (LOCK, spec 18.12): at attach and
+   per call, a rebuild that keeps a locked net's copper in the replay, the calls refused
+   on a locked net writing nothing, check()'s warnings, the major-1 refusals; net classes
+   (spec 18.13): CLSS round trip, class recordings at 2 and 4 layers replayed after every
+   route_net with check() clean (classes, net classes, class widths, SRCH levels and
+   planes, GRDS planes), Router and TracedRouter identical in class mode, check()'s
+   warnings, the major-1 refusals (class router, add_pad allow_vias); links layers and planes
+   (spec 18.14): PLNE and the 152-byte SRCH packed and parsed, check()'s bounds and
+   warnings, replay's planes and no_links (tests/test_links.py records a links router);
+   fixed copper (spec 18.15): FIXD round trip and the spec's example bytes (tests/test_fixed.py
+   records fixed copper, its check() warnings and the major-1 refusals).
 
 The traced library must build: if it cannot, these tests fail (they are not
 skipped).
@@ -510,7 +527,9 @@ class SameResults(unittest.TestCase):
 
     def test_signatures(self):
         names = ("search", "route_net", "drop_to_plane", "commit", "add_via", "rip", "rebuild",
-                 "snapshot", "add_pad", "claim_rect", "block_rect", "block_cells", "claim_disc")
+                 "snapshot", "add_pad", "claim_rect", "block_rect", "block_cells", "claim_disc",
+                 "set_net", "lock", "unlock", "add_fixed_segment", "add_fixed_via", "reserve",
+                 "release", "release_net", "block_vias")
         for n in names:
             self.assertEqual(inspect.signature(getattr(TracedRouter, n)),
                              inspect.signature(getattr(gridrouter.Router, n)), n)
@@ -732,8 +751,10 @@ class Format(unittest.TestCase):
         self.assertEqual(len(tr.errors), 4)
         with self.assertRaises(ValueError):
             tf.read_trace(b"GRTRACX\0" + data[8:])
+        with self.assertRaises(ValueError):          # majors 1 and 2 are read (spec 18.8)
+            tf.read_trace(tf.HEADER.pack(tf.MAGIC, 3, 0, 0, 0.0))
         with self.assertRaises(ValueError):
-            tf.read_trace(tf.HEADER.pack(tf.MAGIC, 2, 0, 0, 0.0))
+            tf.read_trace(tf.HEADER.pack(tf.MAGIC, 0, 0, 0, 0.0))
         minor = tf.read_trace(tf.HEADER.pack(tf.MAGIC, 1, 7, 99, 0.0) + data[24:])
         self.assertEqual(len(minor.chunks), 9)
 
@@ -1291,6 +1312,928 @@ class Decisions(unittest.TestCase):
                 self.assertIn("RUN is corrupt", errs[1])
 
 
+# -- 7. format 2.0 (spec section 18) ------------------------------------------------------------
+def sample_fields2():
+    """The chunks that change in 2.0 (RUN, GRDS, SRCH), for a 3-layer router, and NSET."""
+    f = sample_fields()
+    dirs = f["RUN "]["dirs"]
+    rng = random.Random(6)
+    nc = 6 * 5
+    run = dict(f["RUN "])
+    run.update(layer_name=["F.Cu", "In1.Cu", "B.Cu"], nlev=2,
+               step=gridrouter.make_step(dirs, [1.6, 1.0, 2.0], 1.2, ("x", None, "y")),
+               layer_cost=[[0, 250, 400], [300, 0, 250], [400, 250, 0]], layer_mode=[0, 2, 1])
+    grds = dict(which=1, nc=nc, nl=3, nlev=2, label="lbl",
+                grids=[[rng.choice([0, 1, -2, tf.BLOCK]) for _ in range(nc)] for _ in range(6)],
+                novia=bytes(rng.randrange(3) for _ in range(nc)))
+    srch = dict(f["SRCH"])
+    srch.update(level=1, via_level=1, layer_mask=5, via_cost=300, max_expand=1 << 40,
+                ban=[3, 33], nban=2, status=2, qflags=tf.Q_NO_VIA, fixed_len=136,
+                src=[1, 62, 62], path=[1, 7, 67])
+    out = dict(f)
+    out.update({"RUN ": run, "GRDS": grds, "SRCH": srch,
+                "NSET": dict(net=-3, nflags=tf.N_NO_VIA, via_cost=400),
+                "LOCK": dict(net=7, op=tf.L_LOCK),
+                "CLSS": clss_fields(TWO_LEVELS, edge_safe=False, merge_levels=True),
+                "PLNE": plne_fields(nc, rng),
+                "FIXD": dict(net=5, kind=tf.F_VIA, layer=-1, cls=-1, piece=0, x0=0.25, y0=0.3,
+                             x1=0.25, y1=0.3, width=0.6, drill=0.3),
+                "RSRV": dict(rid=2, net=6, kind=1, rflags=tf.R_USED | tf.R_SNAPPED, layers=5,
+                             rad=[], box=(1, 0, 4, 3), area=(0.1, 0.0, 0.4, 0.3), cells=[],
+                             anchors=[7, 38], cov=[38]),
+                "RLSE": dict(rid=2, net=6),
+                "BVIA": dict(net=tf.BLOCK, nplanes=2, box=(0, 1, 2, 3), x0=0.0, y0=0.1, x1=0.15,
+                             y1=0.25)})
+    return out
+
+
+def plne_fields(nc, rng):
+    """PLNE fields (18.14) as the parser gives them: a plane on layer 1, a links layer with a
+    plane on layer 2; nkind 2."""
+    def mask():
+        return bytes(rng.randrange(2) for _ in range(nc))
+    e1 = dict(layer=1, plane_net=4, eflags=tf.E_PLANE, link_max=0.0, min_neck=0.5,
+              clearance=None, antipad=None, link_r2=0, neck_lo2=4, neck_hi2=12,
+              cut_track=[3, 4], cut_via=[5, 6],
+              pad_margin=[0.2, 0.25], outline=mask(), area=None)
+    e2 = dict(layer=2, plane_net=7, eflags=tf.E_PLANE | tf.E_LINKS, link_max=3.0, min_neck=1.0,
+              clearance=0.3, antipad="class", link_r2=900, neck_lo2=60, neck_hi2=150,
+              cut_track=[4, 5],
+              cut_via=[6, 7], pad_margin=[0.3, 0.3], outline=mask(), area=mask())
+    return dict(link_retries=4, nkind=2, entries=[e1, e2])
+
+
+CLASSES = {"Default": {"track": 0.2, "clearance": 0.15, "via_dia": 0.6, "drill": 0.3},
+           "Power": {"track": 0.5, "clearance": 0.2, "via_dia": 0.8, "drill": 0.4,
+                     "fallback": "Default"},
+           "Fine": {"track": 0.127, "clearance": 0.127, "via_dia": 0.45, "drill": 0.2,
+                    "fallback": "Default"}}
+RULES = {"hole_clearance": 0.25, "hole_to_hole": 0.25, "edge_clearance": 0.3,
+         "pad_clearance": 0.2}
+TWO_LEVELS = {"thin": {"track": 0.2, "clearance": 0.15, "via_dia": 0.6, "drill": 0.3},
+              "wide": {"track": 0.5, "clearance": 0.15, "via_dia": 0.6, "drill": 0.3,
+                       "fallback": "thin"}}
+
+
+def clss_fields(classes=CLASSES, **kw):
+    """CLSS fields (18.13) of gridrouter.class_table(classes, RULES), levels without keys."""
+    ct = gridrouter.class_table(classes, RULES, 0.1, **kw)
+    f = dict(vars(ct))
+    f["levels"] = [{"track": lv["track"], "via": lv["via"]} for lv in ct.levels]
+    f["cls"] = {n: {k: v for k, v in c.items()} for n, c in ct.cls.items()}
+    return f
+
+
+EXAMPLE_20 = (
+    "4752545241434500020000000000000000001080e0c0da4152554e2020010000000000000000e03f02000000"
+    "010000000100000000000040fa00000096000000900100000a000000040000001e0000000300000005000000"
+    "0500000007000000050000000700000008000000000000009a9999999999b93f000000000000000000000000"
+    "000000009a9999999999c93f000000000000e03f333333333333d33f000000000000e03f9a9999999999d93f"
+    "00000000000000000000000000000000333333333333e33f333333333333d33f030000000200000001000000"
+    "000000000a0000000a000000100000000a000000000000000000000000000000fa0000002c010000fa000000"
+    "00000000fa0000002c010000fa000000000000000000000002000000000000000000000004000000462e4375"
+    "06000000496e312e4375000004000000422e43754752445346000000000000000000e83f0000000002000000"
+    "0300000002000000000000000000004000000000000000000000000000000000050000000000004005000000"
+    "0000000000000000050000000500000001000000")
+
+# test_trace's legacy recording (legacy_recording()), its time fields zeroed: sha256 of the
+# bytes recorded on main (fc4143f) and on this version; format 1.0 must not change
+LEGACY_SHA = {False: (201512, "5ef2acb913cde1ba9ab812b2a8c48f255f5ca78cab4782d787bbdc992d16281d"),
+              True: (232024, "d0986795248b6fd244f52a1677fb2961478b76bb0006727f8378f38a0d0b4c51")}
+
+
+def zero_times(buf):
+    """The trace bytes with every time field zeroed (spec 1.0: header open_time, chunk t,
+    SRCH duration_s, END wall_s), walked from the spec, not with the reader."""
+    buf = bytearray(buf)
+    buf[16:24] = bytes(8)
+    off = 24
+    while off < len(buf):
+        tag, n, _ = struct.unpack_from("<4sId", buf, off)
+        buf[off + 8:off + 16] = bytes(8)
+        p = {b"SRCH": 56, b"END ": 32}.get(tag)
+        if p is not None:
+            buf[off + 16 + p:off + 24 + p] = bytes(8)
+        off += 16 + n + (-n) % 8
+    return bytes(buf)
+
+
+def legacy_recording(path, strict):
+    nx, ny = 70, 50
+    pads, blocks = make_board(74000 + strict, strict, nx, ny, 5)
+    r = TracedRouter(nx, ny, 0.1, strict=strict, max_rips=10)
+    rec = Recorder(path, producer="test_trace legacy")
+    rec.attach(r)
+    route_board(r, nx, pads, blocks)
+    rec.grids("end")
+    rec.routes()
+    rec.close()
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class Format2(unittest.TestCase):
+    def test_worked_example(self):
+        """Section 18.10 of the spec, byte for byte."""
+        expect = bytes.fromhex(EXAMPLE_20)
+        self.assertEqual(len(expect), 416)
+        run = dict(nx=2, ny=1, block=tf.BLOCK, via_cost=250, rip_cost=150, max_rips=400, h_max=10,
+                   h_min=4, h_off=30, r_track=[3, 5], r_wide=[5, 7], r_via=[5, 7], r_via_space=8,
+                   flags=0, cell=0.1, origin_x=0.0, origin_y=0.0, track=0.2, track_wide=0.5,
+                   pad_clear=[0.3, 0.5], pad_novia=0.4, edge_margin=[0.0, 0.0], via_dia=0.6,
+                   via_drill=0.3, dirs=[(1, 0, 10)], step=[[10], [16], [10]], turn=[[0], [0]],
+                   layer_cost=[[0, 250, 300], [250, 0, 250], [300, 250, 0]],
+                   layer_mode=["route", "none", "route"], nlev=2, producer="",
+                   layer_name=["F.Cu", "In1.Cu", "B.Cu"])
+        grds = dict(which=0, nc=2, nl=3, nlev=2, label="",
+                    grids=[[tf.BLOCK, 0], [0, 0], [0, 5], [tf.BLOCK, 5], [0, 0], [5, 5]],
+                    novia=bytes([1, 0]))
+        path = tmp("example20.grtrace")
+        w = tf.TraceWriter(path, open_time=1795392000.25, major=2)
+        w.chunk("RUN ", tf.pack("RUN ", run, 2), t=0.5)
+        w.chunk("GRDS", tf.pack("GRDS", grds, 2), t=0.75)
+        w.close()
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), expect)
+        tr = tf.read_trace(expect)
+        self.assertEqual((tr.header.major, tr.header.minor), (2, 0))
+        self.assertEqual(tr.errors, [])
+        r, g = tr.chunks[0].data, tr.chunks[1].data
+        self.assertEqual((r.nl, r.nlev, r.layer_mode, r.layer_name),
+                         (3, 2, [0, 2, 0], ["F.Cu", "In1.Cu", "B.Cu"]))
+        self.assertEqual(norm(g.grids), grds["grids"])
+        self.assertEqual(g.novia, b"\x01\x00")
+
+    def test_round_trip(self):
+        fields = sample_fields2()
+        path = tmp("all2.grtrace")
+        w = tf.TraceWriter(path, major=2)
+        for tag in tf.TAGS2:
+            w.chunk(tag, tf.pack(tag, fields[tag], 2))
+        w.close()
+        tr = tf.read_trace(path)
+        self.assertEqual(tr.header.major, 2)
+        self.assertTrue(tr.complete)
+        self.assertEqual(tr.errors, [])
+        self.assertEqual([c.tag for c in tr.chunks], list(tf.TAGS2))
+        with open(path, "rb") as f:
+            raw = f.read()
+        for c in tr.chunks:
+            want = fields[c.tag]
+            if c.tag == "BRD ":
+                want = board_fields(want)
+            got = norm(c.data)
+            for k, v in want.items():
+                self.assertEqual(got[k], norm(v), "%s.%s" % (c.tag, k))
+            src = c.data if c.tag != "BRD " else tf.BoardWriter.from_fields(c.data)
+            self.assertEqual(tf.pack(c.tag, src, 2), raw[c.offset + 16:c.offset + 16 + c.length],
+                             c.tag)
+        s = tf.summary(tr)
+        self.assertEqual(s["format"], 2)
+        # NSET (18.11): the spec's example bytes; 2.0 only (a 1.0 reader skips the tag)
+        nset = tf.pack("NSET", dict(net=3, nflags=1, via_cost=400), 2)
+        self.assertEqual(nset, bytes.fromhex("03000000010000009001000000000000"))
+        self.assertIsNone(tf.parse("NSET", nset, 30, 1))
+        with self.assertRaises(ValueError):
+            tf.pack("NSET", fields["NSET"], 1)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("NSET", nset[:12], 30, 2, 3, 2)
+        d = tf.parse("NSET", nset + bytes(8), 30, 2, 3, 2)     # a later minor's fields
+        self.assertEqual((d.net, d.nflags, d.via_cost), (3, 1, 400))
+        # LOCK (18.12): the spec's example bytes; 2.0 only
+        lock = tf.pack("LOCK", dict(net=7, op=1), 2)
+        self.assertEqual(lock, bytes.fromhex("0700000001000000"))
+        self.assertIsNone(tf.parse("LOCK", lock, 30, 1))
+        with self.assertRaises(ValueError):
+            tf.pack("LOCK", fields["LOCK"], 1)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("LOCK", lock[:6], 30, 2, 3, 2)
+        d = tf.parse("LOCK", lock + bytes(8), 30, 2, 3, 2)
+        self.assertEqual((d.net, d.op), (7, 1))
+        # FIXD (18.15): the spec's example bytes; 2.0 only
+        fixd = tf.pack("FIXD", dict(net=3, kind="segment", layer=0, cls=None, piece=0, x0=1.0,
+                                    y0=2.0, x1=3.0, y1=2.0, width=0.25, drill=None), 2)
+        self.assertEqual(fixd, bytes.fromhex(
+            "0300000000000000" "00000000ffffffff" "0000000000000000" "000000000000f03f"
+            "0000000000000040" "0000000000000840" "0000000000000040" "000000000000d03f"
+            "0000000000000000"))
+        self.assertIsNone(tf.parse("FIXD", fixd, 30, 1))
+        with self.assertRaises(ValueError):
+            tf.pack("FIXD", fields["FIXD"], 1)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("FIXD", fixd[:64], 30, 2, 3, 2)
+        d = tf.parse("FIXD", fixd + bytes(8), 30, 2, 3, 2)
+        self.assertEqual((d.net, d.kind, d.layer, d.cls, d.piece, d.x1, d.width, d.drill),
+                         (3, 0, 0, -1, 0, 3.0, 0.25, 0.0))
+        # RSRV, RLSE (18.16): the spec's example bytes; BVIA (18.17); 2.0 only
+        rsrv = tf.pack("RSRV", dict(rid=1, net=3, kind="cells", rflags=tf.R_SNAPPED, rad=[3, 5],
+                                    cells=[105, 106], anchors=[105, 106]), 2)
+        self.assertEqual(rsrv, bytes.fromhex(
+            "0100000003000000" "0000000002000000" "0000000002000000" + "00" * 16 +
+            "0200000002000000" + "00" * 40 + "0300000005000000" "690000006a000000"
+            "690000006a000000"))
+        self.assertEqual(len(rsrv), 112)
+        rlse = tf.pack("RLSE", fields["RLSE"], 2)
+        bvia = tf.pack("BVIA", fields["BVIA"], 2)
+        self.assertEqual((len(rlse), len(bvia)), (8, 56))
+        for tag, raw in (("RSRV", rsrv), ("RLSE", rlse), ("BVIA", bvia)):
+            self.assertIsNone(tf.parse(tag, raw, 30, 1))
+            with self.assertRaises(ValueError):
+                tf.pack(tag, fields[tag], 1)
+        for raw in (rsrv[:80], rsrv[:108]):                 # the fixed part, the arrays
+            with self.assertRaises(tf.CorruptChunk):
+                tf.parse("RSRV", raw, 30, 2, 3, 2)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("RLSE", rlse[:4], 30, 2, 3, 2)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("BVIA", bvia[:48], 30, 2, 3, 2)
+        d = tf.parse("RSRV", rsrv + bytes(8), 30, 2, 3, 2)
+        self.assertEqual((d.rid, d.net, d.kind, d.rflags, d.rad, d.cells, d.anchors, d.cov),
+                         (1, 3, 0, 2, [3, 5], [105, 106], [105, 106], []))
+        d = tf.parse("BVIA", bvia + bytes(8), 30, 2, 3, 2)
+        self.assertEqual((d.net, d.nplanes, d.box, d.y1), (tf.BLOCK, 2, (0, 1, 2, 3), 0.25))
+        # a SRCH of a later 2.x minor: a longer fixed part is skipped (18.9)
+        p = tf.pack("SRCH", fields["SRCH"], 2)
+        later = bytearray(p[:92] + struct.pack("<I", 144) + p[96:136] + bytes(8) + p[136:])
+        d = tf.parse("SRCH", bytes(later), 30, 2, 3, 2)
+        self.assertEqual((list(d.src), list(d.ban), list(d.path)), ([1, 62, 62], [3, 33], [1, 7, 67]))
+        for bad in (128, 140):
+            with self.assertRaises(tf.CorruptChunk):
+                tf.parse("SRCH", p[:92] + struct.pack("<I", bad) + p[96:], 30, 2, 3, 2)
+        # GRDS with nl / nlev other than the RUN's: corrupt
+        g = tf.pack("GRDS", fields["GRDS"], 2)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("GRDS", g, 30, 2, 4, 2)
+        # RUN bounds (18.6)
+        run = dict(fields["RUN "], layer_name=["L%d" % k for k in range(9)],
+                   step=[[10] * 8] * 9, layer_cost=[[0] * 9] * 9, layer_mode=[0] * 9)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("RUN ", tf.pack("RUN ", run, 2), None, 2)
+        run = dict(fields["RUN "], layer_mode=[0, 3, 0])
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("RUN ", tf.pack("RUN ", run, 2), None, 2)
+
+    def test_command_line(self):
+        import contextlib
+        import io
+        path = tmp("cli2.grtrace")
+        r = TracedRouter(30, 20, 0.1, layers=[{}, {"mode": "none"}, {}, {}])
+        with Recorder(path, major=2) as rec:
+            rec.attach(r)
+            r.search(1, {(0, 5 * 30 + 5)}, {(3, 15 * 30 + 25)}, False)
+            rec.grids("x")
+        for cmd, want in (("summary", "format:          2.0, 4 layers"), ("dump", "nl=4"),
+                          ("check", "0 problems")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = tf._main([cmd, path])
+            self.assertEqual(code, 0, cmd)
+            self.assertIn(want, buf.getvalue(), cmd)
+
+
+class Recorder2(unittest.TestCase):
+    def test_replay_4_layers(self):
+        """Format 2.0 recordings of 4-layer routers: no reader errors, check() clean, the replay
+        equal to the router after every route_net, GRDS equal to the router's grids."""
+        from test_layers import make_board_ml, random_layers
+        boards = checked = 0
+        for k in range(max(2, int(6 * SCALE))):
+            rng = rng_for(46000 + k)
+            strict = k % 2 == 1
+            nx, ny = rng.randint(70, 110), rng.randint(50, 80)
+            layers, cost = random_layers(rng, 4)
+            r = TracedRouter(nx, ny, 0.1, strict=strict, max_rips=25, check=True, layers=layers,
+                             layer_cost=cost)
+            self.assertEqual(recorder.format_major(r), 2)
+            routable = [l for l in range(4) if r.layer_modes[l] != "none"]
+            pads, blocks = make_board_ml(46000 + k, strict, nx, ny, rng.randint(5, 10), 4,
+                                         routable)
+            path = tmp("replay4_%d.grtrace" % k)
+            states = []
+            with Recorder(path, major=2) as rec:
+                rec.attach(r)
+
+                def chk(step, name, ripped):
+                    states.append(copy.deepcopy(router_state(r)))
+                route_board(r, nx, pads, blocks, chk)
+                rec.grids("end")
+                rec.routes()
+                final = router_state(r)
+                grids_now = [list(x) for lev in r._grid for x in lev]
+                novia = bytes(r.novia)
+                failed, rips = list(r.failed), r.rips
+            tr = tf.read_trace(path)
+            self.assertEqual(tr.header.major, 2)
+            self.assertEqual(tr.errors, [])
+            self.assertEqual(tf.check(tr), [], "board %d" % k)
+            self.assertEqual(replay_state(tf.replay(tr)), final, "board %d" % k)
+            rne = [i for i, c in enumerate(tr.chunks) if c.tag == "RNE "]
+            self.assertEqual(len(rne), len(states))
+            for i, st in zip(rne, states):
+                self.assertEqual(replay_state(tf.replay(tr, upto=i)), st, "board %d chunk %d"
+                                 % (k, i))
+                checked += 1
+            run = chunks_of(tr, "RUN ")[0]
+            self.assertEqual((run.nl, run.nlev, run.layer_name, run.layer_cost, run.step),
+                             (4, 2, r.layer_names, r.layer_cost, r.STEP))
+            self.assertEqual(run.layer_mode, [tf.LAYER_MODES.index(m) for m in r.layer_modes])
+            g = chunks_of(tr, "GRDS")[-1]
+            self.assertEqual((g.label, norm(g.grids), g.novia), ("end", grids_now, novia))
+            # a links layer (unbounded, no plane: never a refusal) gives the 152-byte form
+            fixed = 152 if "links" in r.layer_modes else 136
+            for s in chunks_of(tr, "SRCH"):
+                self.assertEqual((s.fixed_len, s.via_level, s.layer_mask, s.via_cost,
+                                  s.max_expand, s.nban, s.qflags), (fixed, 1, 15, -1, 0, 0, 0))
+                self.assertEqual(s.level, 1 if s.flags & tf.S_WIDE else 0)
+                self.assertIn(s.status, (0, 1, 2, 3))
+                self.assertTrue(all(c < 4 * nx * ny for c in s.path))
+            end = chunks_of(tr, "END ")[0]
+            self.assertEqual(end.failed, [(str(a), str(b)) for a, b in failed])
+            self.assertEqual(end.rips, rips)
+            boards += 1
+        STATS["replay4"] = (boards, checked)
+
+    def test_major_1_refusals(self):
+        def refused(router, **kw):
+            path = tmp("refuse.grtrace")
+            rec = Recorder(path, **kw)
+            with self.assertRaises(ValueError) as cm:
+                rec.attach(router)
+            rec._w.close()
+            tr = tf.read_trace(path)
+            self.assertEqual(tr.chunks, [])         # nothing written
+            return str(cm.exception)
+
+        msg = refused(TracedRouter(20, 20, 0.1, layers=[{}] * 3))
+        self.assertIn("3 layers", msg)
+        self.assertIn("major=2", msg)
+        self.assertIn("mode 'none'", refused(TracedRouter(20, 20, 0.1,
+                                                            layers=[{}, {"mode": "none"}])))
+        self.assertIn("mode 'links'", refused(TracedRouter(20, 20, 0.1,
+                                                             layers=[{}, {"mode": "links"}])))
+        self.assertIn("100 from layer 0 to 1 but 300",
+                      refused(TracedRouter(20, 20, 0.1, layer_cost=[[0, 100], [300, 0]])))
+        with self.assertRaises(ValueError):
+            Recorder(tmp("m3.grtrace"), major=3)
+        with self.assertRaises(ValueError):
+            Recorder(tmp("m0.grtrace"), major=0)
+        rec = Recorder(tmp("names.grtrace"), major=2)
+        with self.assertRaises(ValueError):
+            rec.attach(TracedRouter(20, 20, 0.1, layers=[{}] * 3), layer_names=["A", "B"])
+        rec.close()
+        # format_major and the query check
+        for kw, major in (({}, 1), ({"layers": [{}, {}]}, 1), ({"layer_cost": 300}, 1),
+                          ({"layer_cost": [[0, 7], [7, 0]]}, 1),
+                          ({"layer_cost": {"per_layer": [5, 0]}}, 1), ({"layers": [{}] * 3}, 2),
+                          ({"layers": [{}, {"mode": "links"}]}, 2),
+                          ({"layer_cost": [[0, 7], [8, 0]]}, 2)):
+            self.assertEqual(recorder.format_major(gridrouter.Router(20, 20, 0.1, **kw)), major, kw)
+        q = recorder._v1_query_problem
+        self.assertIsNone(q({}))
+        self.assertIsNone(q(dict(via_level=1, via_cost=-1, max_expand=0, ban=b"", qflags=0,
+                                 layer_mask=3)))
+        self.assertIsNone(q(dict(layer_mask=0xFFFFFFFF)))
+        for bad in (dict(via_level=0), dict(via_cost=100), dict(max_expand=5), dict(ban=[3]),
+                    dict(qflags=tf.Q_NO_VIA), dict(layer_mask=1)):
+            self.assertIsNotNone(q(bad), bad)
+        rec = Recorder(tmp("q1.grtrace"))
+        with self.assertRaises(ValueError):
+            rec._check_query(dict(via_cost=100))
+        rec._check_query(None)
+        rec.close()
+        # a 2-layer general router with a symmetric layer_cost records as 1.0: via_cost is
+        # the cost of its layer change
+        path = tmp("sym1.grtrace")
+        with Recorder(path) as rec:
+            rec.attach(TracedRouter(20, 20, 0.1, layer_cost=[[0, 321], [321, 0]]))
+        tr = tf.read_trace(path)
+        self.assertEqual(tr.header.major, 1)
+        self.assertEqual(chunks_of(tr, "RUN ")[0].via_cost, 321)
+        # and a 2.0 recording of the default router
+        path = tmp("legacy2.grtrace")
+        with Recorder(path, major=2) as rec:
+            r = TracedRouter(20, 20, 0.1)
+            rec.attach(r)
+            r.search(1, {(0, 45)}, {(1, 300)}, False)
+        tr = tf.read_trace(path)
+        self.assertEqual(tr.errors, [])
+        self.assertEqual(tf.check(tr), [])
+        run = chunks_of(tr, "RUN ")[0]
+        self.assertEqual((run.nl, run.layer_cost, run.layer_mode), (2, [[250, 250], [250, 250]],
+                                                                     [0, 0]))
+
+    def test_net_settings(self):
+        """2.0: NSET at attach and for every set_net call, SRCH with the no_via / via_cost the
+        search ran with, replay's net_settings, check() clean, the replayed copper equal to
+        the router's (spec 18.5, 18.11)."""
+        nx = 60
+        path = tmp("netset.grtrace")
+        r = TracedRouter(nx, 40, 0.1, check=True)
+        r.set_net(4, via_cost=33)                    # before attach: written at attach
+        pads = {}
+        for net, name, spots in ((1, "A", ((1.0, 1.0, (0,)), (4.0, 3.0, (1,)))),
+                                 (2, "B", ((1.0, 3.0, (0,)), (5.0, 1.0, (1,))))):
+            pads[name] = []
+            for k, (cx, cy, layers) in enumerate(spots):
+                r.add_pad(net, layers, cx, cy, cx - 0.05, cy - 0.05, cx + 0.05, cy + 0.05, 0)
+                cell = int(round(cy / 0.1)) * nx + int(round(cx / 0.1))
+                pads[name].append((cx, cy, layers, [(layers[0], cell)], "%s.%d" % (name, k)))
+        r.snapshot()
+        with Recorder(path, major=2) as rec:
+            rec.attach(r, nets={1: "A", 2: "B"})
+            r.set_net(1, no_via=True)
+            r.set_net(2, via_cost=60)
+            r.set_net(5, no_via=True)
+            r.set_net(5, no_via=False)               # back to the defaults: still recorded
+            c = 20 * nx + 30                         # clear of the pads and their margins
+            r.search(3, {(0, c)}, {(1, c + 4)}, False, no_via=True)
+            r.search(3, {(0, c)}, {(1, c)}, False, via_cost=7)
+            r.search(2, {(0, c)}, {(1, c)}, False, via_cost=-1)
+            r.route_net(1, "A", pads["A"], False, 0)
+            r.route_net(2, "B", pads["B"], False, 0)
+            r.drop_to_plane(1, "A", pads["A"][0], set())
+            rec.routes()
+            final = router_state(r)
+        tr = tf.read_trace(path)
+        self.assertEqual(tr.errors, [])
+        self.assertEqual(tf.check(tr), [])
+        self.assertEqual(replay_state(tf.replay(tr)), final)
+        self.assertEqual([c.tag for c in tr.chunks[:5]], ["RUN ", "GRDS", "NETS", "NSET", "NSET"])
+        nsets = [(d.net, d.nflags, d.via_cost) for d in chunks_of(tr, "NSET")]
+        self.assertEqual(nsets, [(4, 0, 33), (1, 1, -1), (2, 0, 60), (5, 1, -1), (5, 0, -1)])
+        self.assertEqual(tf.replay(tr).net_settings, {1: (True, -1), 2: (False, 60),
+                                                      4: (False, 33)})
+        k = next(i for i, c in enumerate(tr.chunks) if c.tag == "NSET" and c.data.net == 2)
+        self.assertEqual(tf.replay(tr, upto=k - 1).net_settings, {1: (True, -1), 4: (False, 33)})
+        srch = chunks_of(tr, "SRCH")
+        a = [s for s in srch if s.net == 1]
+        b = [s for s in srch if s.net == 2]
+        self.assertTrue(a and all((s.qflags, s.via_cost) == (tf.Q_NO_VIA, -1) for s in a))
+        self.assertTrue(all(not s.flags & tf.S_FOUND for s in a))      # A.1 is on B.Cu only
+        self.assertEqual([(s.qflags, s.via_cost) for s in b], [(0, -1), (0, 60)])
+        self.assertEqual(b[0].cost, 250)
+        n3 = [s for s in srch if s.net == 3]
+        self.assertEqual([(s.qflags, s.via_cost, s.cost) for s in n3],
+                         [(tf.Q_NO_VIA, -1, -1), (0, 7, 7)])
+        self.assertEqual(r.vias.get(1, set()), set())
+        self.assertEqual(len(r.vias[2]), 1)
+        self.assertEqual(chunks_of(tr, "DROP")[0].ok, 0)
+        self.assertEqual(r.failures[("A", "A.0")][0], "no_via")
+        # the dump names the settings
+        self.assertIn("no_via", tf._describe(tr.chunks[4]))
+
+    def test_net_settings_refused_by_major_1(self):
+        nx = 40
+        path = tmp("netset1.grtrace")
+        r = TracedRouter(nx, 30, 0.1)
+        rec = Recorder(path)
+        rec.attach(r)
+        n0 = len(tf.read_trace(path).chunks)
+        for call in (lambda: r.set_net(1, no_via=True), lambda: r.set_net(1, via_cost=5),
+                     lambda: r.search(1, {(0, 45)}, {(1, 300)}, False, no_via=True),
+                     lambda: r.search(1, {(0, 45)}, {(1, 300)}, False, via_cost=0),
+                     lambda: r.route_net(1, "A", [(1.0, 1.0, (0,), [(0, 410)], "A.0"),
+                                                  (2.0, 2.0, (0,), [(0, 820)], "A.1")],
+                                         False, 0, via_cost=9)):
+            with self.assertRaises(ValueError) as cm:
+                call()
+            self.assertIn("major=2", str(cm.exception))
+        self.assertEqual(len(tf.read_trace(path).chunks), n0)       # nothing written
+        self.assertEqual(r.net_settings(1), {"no_via": False, "via_cost": -1, "max_rips": -1})
+        r.set_net(1, no_via=False, via_cost=-1)     # leaves the defaults: accepted, no chunk
+        r.search(1, {(0, 45)}, {(1, 300)}, False, no_via=False, via_cost=-1)
+        rec.close()
+        tr = tf.read_trace(path)
+        self.assertEqual(tr.header.major, 1)
+        self.assertEqual(tf.check(tr), [])
+        self.assertEqual([c.tag for c in tr.chunks], ["RUN ", "GRDS", "SRCH", "END "])
+        # a router with settings: attach refused, format_major 2
+        q = TracedRouter(nx, 30, 0.1)
+        q.set_net(3, via_cost=1)
+        self.assertEqual(recorder.format_major(q), 2)
+        rec = Recorder(tmp("netset1b.grtrace"))
+        with self.assertRaises(ValueError) as cm:
+            rec.attach(q)
+        self.assertIn("set_net", str(cm.exception))
+        rec.close()
+
+    def test_links_chunks(self):
+        """PLNE and the SRCH links fields (18.14): pack / parse, a 136-byte SRCH without them,
+        check()'s bounds and warnings, replay's planes and no_links."""
+        f = sample_fields2()
+        srch = dict(f["SRCH"], search_id=0, route_id=NONE32, ctx=0, repeat_of=NONE32, qflags=0,
+                    layer_mask=7, tgt=[59], links_mask=4, seed=[2, 9], vban=[5, 6, 7])
+        b = tf.pack("SRCH", srch, 2)
+        d = tf.parse("SRCH", b, 30, 2)
+        self.assertEqual((d.fixed_len, d.links_mask, d.nseed, d.nvban), (152, 4, 2, 3))
+        self.assertEqual((list(d.seed), list(d.vban), list(d.ban), list(d.path)),
+                         ([2, 9], [5, 6, 7], [3, 33], [1, 7, 67]))
+        self.assertEqual(tf.pack("SRCH", d, 2), b)
+        d136 = tf.parse("SRCH", tf.pack("SRCH", dict(srch, links_mask=None), 2), 30, 2)
+        self.assertEqual((d136.fixed_len, d136.links_mask, len(d136.seed), len(d136.vban)),
+                         (136, None, 0, 0))
+        with self.assertRaises(tf.CorruptChunk):        # masks of nc bytes
+            tf.parse("PLNE", tf.pack("PLNE", f["PLNE"], 2), 60, 2)
+
+        def trace(extra):
+            path = tmp("links.grtrace")
+            w = tf.TraceWriter(path, major=2)
+            w.chunk("RUN ", tf.pack("RUN ", f["RUN "], 2))
+            for tag, fields in extra:
+                w.chunk(tag, tf.pack(tag, fields, 2))
+            w.close()
+            return tf.read_trace(path)
+        plne = f["PLNE"]
+        clean = trace([("PLNE", plne), ("NSET", dict(net=3, nflags=tf.N_NO_LINKS, via_cost=-1)),
+                       ("SRCH", srch)])
+        self.assertEqual(tf.check(clean), [])
+        st = tf.replay(clean)
+        self.assertEqual((st.no_links, norm(st.planes)), ({3}, norm(plne)))
+        self.assertIsNone(tf.replay(trace([])).planes)
+        bad_entry = dict(plne["entries"][1], layer=5)
+        cases = [
+            ([("NSET", dict(net=3, nflags=tf.N_NO_LINKS, via_cost=-1))],
+             "unknown nflags bits 0x4"),
+            ([("PLNE", plne), ("PLNE", plne)], "a second PLNE"),
+            ([("PLNE", dict(plne, nkind=3, entries=[]))], "nkind 3, the session has 2"),
+            ([("PLNE", dict(plne, entries=[bad_entry]))], "entry layer 5 outside"),
+            ([("PLNE", dict(plne, entries=[plne["entries"][0], dict(plne["entries"][1],
+                                                                    area=None)]))],
+             "links bit disagrees"),
+            ([("PLNE", dict(plne, entries=[plne["entries"][0], dict(plne["entries"][1],
+                                                                    neck_lo2=200)]))],
+             "layer 2: neck levels 200 .. 150"),
+            ([("PLNE", dict(plne, entries=[dict(plne["entries"][0], neck_lo2=0),
+                                           plne["entries"][1]]))],
+             "layer 1: neck levels 0 .. 12"),
+            ([("PLNE", plne), ("SRCH", dict(srch, links_mask=2))], "links_mask 0x2"),
+            ([("PLNE", plne), ("SRCH", dict(srch, vban=[30]))], "vban cell out of range"),
+            ([("PLNE", plne), ("SRCH", dict(srch, seed=[40]))], "seed cell out of range")]
+        for extra, want in cases:
+            self.assertIn(want, "\n".join(tf.check(trace(extra))), want)
+        # DROP after several searches: allowed in a session with PLNE only (6 rule 8)
+        drop = [("SRCH", dict(srch, ctx=2, search_id=k)) for k in range(3)] + \
+            [("CMIT", dict(f["CMIT"], ctx=2, route_id=NONE32, copper_id=0)),
+             ("DROP", dict(f["DROP"], ok=1))]
+        self.assertNotIn("preceded by", "\n".join(tf.check(trace([("PLNE", plne)] + drop))))
+        self.assertIn("preceded by", "\n".join(tf.check(trace(drop))))
+
+    def test_check_net_settings(self):
+        """check(): NSET bounds and position; a no_via SRCH that changes layer (18.5, 18.11)."""
+        f = sample_fields2()
+        path = tmp("nsetcheck.grtrace")
+        w = tf.TraceWriter(path, major=2)
+        w.chunk("NSET", tf.pack("NSET", dict(net=1, nflags=0, via_cost=-1), 2))
+        w.chunk("RUN ", tf.pack("RUN ", f["RUN "], 2))
+        w.chunk("NSET", tf.pack("NSET", dict(net=1, nflags=3, via_cost=-5), 2))
+        srch = dict(f["SRCH"], route_id=NONE32, ctx=0, repeat_of=NONE32, tgt=[59])
+        w.chunk("SRCH", tf.pack("SRCH", srch, 2))           # no_via, path 1 -> 7 -> 67
+        w.close()
+        errors, warnings = tf.check(tf.read_trace(path), levels=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("before any RUN", errors[0])
+        text = "\n".join(warnings)
+        for want in ("via_cost -5 < -1", "unknown nflags bits 0x2", "a no_via search changes layer"):
+            self.assertIn(want, text)
+
+    def lock_board(self):
+        """A TracedRouter after snapshot(): net 1 (A) will run across the whole width on F.Cu
+        (B.Cu is blocked), net 2 (B) has a pad on each side of it, net 3 (C) is apart."""
+        nx, ny = 60, 40
+        r = TracedRouter(nx, ny, 0.1, edge_margin=None, strict=True, check=True)
+        r.block_cells(1, 0, 0, nx - 1, ny - 1)
+        pads = {}
+        for name, net, xy in (("A", 1, ((0.1, 2.0), (5.8, 2.0))),
+                              ("B", 2, ((3.0, 0.5), (3.0, 3.5))),
+                              ("C", 3, ((0.5, 3.5), (1.5, 3.5)))):
+            pads[name] = []
+            for k, (cx, cy) in enumerate(xy):
+                r.add_pad(net, (0,), cx, cy, cx - 0.05, cy - 0.05, cx + 0.05, cy + 0.05, 0)
+                cell = int(round(cy / 0.1)) * nx + int(round(cx / 0.1))
+                pads[name].append((cx, cy, (0,), [(0, cell)], "%s.%d" % (name, k)))
+        r.snapshot()
+        r.on_warning = lambda kind, payload: None
+        return r, pads
+
+    def test_locks(self):
+        """2.0: LOCK at attach and for every lock / unlock call; a rebuild keeps a locked
+        net's copper (RBLD nets -1, no RIP) and the replay keeps it too; calls refused on a
+        locked net write nothing; SNAP ends every lock; replay's locked; check() clean."""
+        def without_c(st):                              # C's copper predates the attach
+            return tuple({n: v for n, v in d.items() if n != 3} if not k else
+                         {e: w for e, w in d.items() if e[0] != 3} for k, d in
+                         ((0, st[0]), (0, st[1]), (0, st[2]), (1, st[3])))
+
+        r, pads = self.lock_board()
+        r.route_net(3, "C", pads["C"], False, 0)        # before attach
+        r.lock(3)
+        path = tmp("locks.grtrace")
+        with Recorder(path, major=2) as rec:
+            rec.attach(r, nets={1: "A", 2: "B", 3: "C"})
+            self.assertEqual(r.route_net(1, "A", pads["A"], False, 0), [])
+            r.lock(1)
+            r.lock(1)                                   # again: recorded, changes nothing
+            n0 = len(tf.read_trace(path).chunks)
+            for call in (lambda: r.route_net(1, "A", pads["A"], False, 0),
+                         lambda: r.drop_to_plane(1, "A", pads["A"][0], set()),
+                         lambda: r.commit(1, [(0, 100), (0, 101)], False, 0),
+                         lambda: r.add_via(1, 30, 30, 0), lambda: r.rip(1)):
+                with self.assertRaises(gridrouter.RouterError):
+                    call()
+            self.assertEqual(len(tf.read_trace(path).chunks), n0)   # nothing written
+            self.assertEqual(r.rebuild(["A", "C", "Z"]), ["A", "C"])
+            self.assertEqual(r.route_net(2, "B", pads["B"], False, 0), [])    # A held
+            self.assertEqual(r.failed, [("B", "B.1")])
+            kept = without_c(router_state(r))
+            r.unlock(1)
+            r.unlock(5)                                 # not locked: recorded, nothing to do
+            self.assertEqual(r.route_net(2, "B", pads["B"], False, 0), ["A"])
+            r.lock(2)
+            r.snapshot()
+            self.assertEqual(r.locked, ())
+            rec.routes()
+            final = without_c(router_state(r))
+        tr = tf.read_trace(path)
+        self.assertEqual(tr.errors, [])
+        self.assertEqual(tf.check(tr), [])
+        self.assertEqual(replay_state(tf.replay(tr)), final)
+        tags = [c.tag for c in tr.chunks]
+        self.assertEqual(tags[:4], ["RUN ", "GRDS", "NETS", "LOCK"])
+        locks = [(d.net, d.op) for d in chunks_of(tr, "LOCK")]
+        self.assertEqual(locks, [(3, 1), (1, 1), (1, 1), (1, 0), (5, 0), (2, 1)])
+        rbld = chunks_of(tr, "RBLD")
+        self.assertEqual((rbld[0].names, rbld[0].nets), (["A", "C", "Z"], [-1, -1, -1]))
+        k = tags.index("RBLD")
+        self.assertNotEqual(tags[k + 1], "RIP ")
+        # after the rebuild: A's copper is still alive in the replay, and A, C locked
+        st = tf.replay(tr, upto=k + 1)
+        self.assertEqual(st.locked, {1, 3})
+        self.assertIn(1, st.edges)
+        i = next(j for j, c in enumerate(tr.chunks) if c.tag == "RNE " and c.data.net == 2)
+        self.assertEqual(replay_state(tf.replay(tr, upto=i)), kept)
+        snap = tags.index("SNAP")
+        self.assertEqual(tf.replay(tr, upto=snap - 1).locked, {2, 3})
+        self.assertEqual(tf.replay(tr).locked, set())
+        self.assertEqual([(d.nets, d.names) for d in rbld[1:]], [([1], ["A"])])
+        self.assertIn("lock", tf._describe(tr.chunks[3]))
+
+    def test_locks_refused_by_major_1(self):
+        r, pads = self.lock_board()
+        path = tmp("locks1.grtrace")
+        rec = Recorder(path)
+        rec.attach(r)
+        n0 = len(tf.read_trace(path).chunks)
+        for call in (lambda: r.lock(1), lambda: r.unlock(1), lambda: r.lock(0)):
+            with self.assertRaises(ValueError) as cm:
+                call()
+            self.assertIn("major=2", str(cm.exception))
+        self.assertEqual(r.locked, ())
+        rec.close()
+        tr = tf.read_trace(path)
+        self.assertEqual(len(tr.chunks), n0 + 1)        # END only
+        # a router with a locked net: attach refused, format_major 2
+        q, _ = self.lock_board()
+        q.lock(2)
+        self.assertEqual(recorder.format_major(q), 2)
+        rec = Recorder(tmp("locks1b.grtrace"))
+        with self.assertRaises(ValueError) as cm:
+            rec.attach(q)
+        self.assertIn("locked", str(cm.exception))
+        rec.close()
+        self.assertEqual(tf.read_trace(tmp("locks1b.grtrace")).chunks[0].tag, "END ")
+
+    def test_check_locks(self):
+        """check(): LOCK bounds and the calls a locked net cannot make (18.12)."""
+        f = sample_fields2()
+        path = tmp("lockcheck.grtrace")
+        w = tf.TraceWriter(path, major=2)
+        w.chunk("RUN ", tf.pack("RUN ", f["RUN "], 2))
+        for net, op in ((0, 1), (4, 3), (5, 1)):
+            w.chunk("LOCK", tf.pack("LOCK", dict(net=net, op=op), 2))
+        w.chunk("RBLD", tf.pack("RBLD", dict(route_id=NONE32, nets=[5], names=["E"]), 2))
+        w.chunk("RIP ", tf.pack("RIP ", dict(net=5, ctx=1, route_id=NONE32, removed=[]), 2))
+        w.chunk("CMIT", tf.pack("CMIT", dict(f["CMIT"], copper_id=0, net=5, ctx=0,
+                                             route_id=NONE32), 2))
+        w.chunk("SNAP", b"\0\0\0\0")
+        w.chunk("RIP ", tf.pack("RIP ", dict(net=5, ctx=0, route_id=NONE32, removed=[]), 2))
+        w.close()
+        errors, warnings = tf.check(tf.read_trace(path), levels=True)
+        self.assertEqual(errors, [])
+        text = "\n".join(warnings)
+        for want in ("net 0 outside 0 < net < BLOCK", "unknown op 3", "names locked net 5",
+                     "RIP of locked net 5", "CMIT of locked net 5"):
+            self.assertIn(want, text)
+        self.assertEqual(text.count("locked net 5"), 3, text)     # not after the SNAP
+
+    def test_close_with_longer_failed_entries(self):
+        """END keeps the first two items of each failed entry (the dongle appends
+        ("time budget", name, queue)); 2-tuples as before."""
+        path = tmp("failed3.grtrace")
+        r = TracedRouter(20, 20, 0.1)
+        rec = Recorder(path)
+        rec.attach(r)
+        r.failed += [("time budget", "N1", ["N2", "N3"]), ("N2", "N2.0"), ("N3", 4), 7]
+        rec.close()
+        end = chunks_of(tf.read_trace(path), "END ")[0]
+        self.assertEqual(end.failed, [("time budget", "N1"), ("N2", "N2.0"), ("N3", "4"),
+                                      ("7", "")])
+        self.assertTrue(rec.closed)
+
+    def test_legacy_bytes(self):
+        """A 1.0 recording of the default router has the bytes of before (time fields zeroed):
+        the hashes were taken on main."""
+        import hashlib
+        for strict in (False, True):
+            buf = zero_times(legacy_recording(tmp("legacy%d.grtrace" % strict), strict))
+            self.assertEqual((len(buf), hashlib.sha256(buf).hexdigest()), LEGACY_SHA[strict],
+                             "strict=%s" % strict)
+
+
+class Classes2(unittest.TestCase):
+    def record(self, k, nl, path):
+        """A class router (TracedRouter, check=True) routing a random board, recorded as 2.0;
+        returns (router, the replay states after every route_net, the final state)."""
+        from test_layers import make_board_ml
+        rng = rng_for(47000 + k)
+        strict = k % 2 == 1
+        nx, ny = rng.randint(70, 100), rng.randint(50, 70)
+        kw = {} if nl == 2 else {"layers": [{}] * nl}
+        r = TracedRouter(nx, ny, 0.1, strict=strict, max_rips=25, check=True, classes=CLASSES,
+                         rules=RULES, merge_levels=k % 3 == 2, **kw)
+        r.on_warning = lambda *a: None
+        self.assertEqual(recorder.format_major(r), 2)
+        pads, blocks = make_board_ml(47000 + k, strict, nx, ny, rng.randint(5, 9), nl,
+                                     list(range(nl)))
+        names = list(CLASSES)
+        states = []
+        with Recorder(path, major=2) as rec:
+            rec.attach(r, nets={p[1]: p[0] for p in pads})
+            for net in sorted({p[1] for p in pads}):
+                r.set_net(net, cls=rng.choice(names), allow_fallback=rng.random() < 0.5)
+
+            def chk(step, name, ripped):
+                states.append(copy.deepcopy(router_state(r)))
+            route_board(r, nx, pads, blocks, chk)
+            if r.log:
+                r.rebuild(sorted(r.log)[:1])
+            r.add_via(999, 3, 3, 0, cls="Power")
+            rec.grids("end")
+            rec.routes()
+            final = router_state(r)
+        return r, states, final
+
+    def test_class_recordings(self):
+        boards = checked = 0
+        for k in range(max(3, int(8 * SCALE))):
+            nl = 4 if k % 2 else 2
+            path = tmp("classes_%d.grtrace" % k)
+            r, states, final = self.record(k, nl, path)
+            tr = tf.read_trace(path)
+            self.assertEqual(tr.errors, [])
+            self.assertEqual(tf.check(tr), [], "board %d" % k)
+            st = tf.replay(tr)
+            self.assertEqual(replay_state(st), final, "board %d" % k)
+            rne = [i for i, c in enumerate(tr.chunks) if c.tag == "RNE "]
+            for i, want in zip(rne, states):
+                self.assertEqual(replay_state(tf.replay(tr, upto=i)), want)
+                checked += 1
+            # the class table and the nets' classes
+            ct = r._ct
+            self.assertEqual(st.classes.names, ct.names)
+            self.assertEqual(st.classes.default, ct.default)
+            for n in ct.names:
+                for key, v in st.classes.cls[n].items():
+                    self.assertEqual(norm(v), norm(ct.cls[n][key]), (n, key))
+            self.assertEqual(st.classes.planes, ct.planes)
+            want = {net: (s["cls"], s["allow_fallback"]) for net, s in r._netopts.items()
+                    if (s["cls"], s["allow_fallback"]) != (ct.default, False)}
+            self.assertEqual(st.net_class, want)
+            tags = [c.tag for c in tr.chunks]
+            self.assertEqual(tags[:4], ["RUN ", "GRDS", "NETS", "CLSS"])
+            run = chunks_of(tr, "RUN ")[0]
+            self.assertEqual(run.nlev, ct.nlev)
+            # SRCH: the searched class's levels and plane; CMIT / VIA: class widths and indices
+            lv = {(c["level"], c["via_level"], c["plane"]) for c in ct.cls.values()}
+            for s in chunks_of(tr, "SRCH"):
+                self.assertIn((s.level, s.via_level, s.via_plane), lv)
+            for c in chunks_of(tr, "CMIT"):
+                self.assertGreater(c.cls, 0)
+                self.assertEqual(c.width_mm, ct.cls[ct.names[c.cls - 1]]["track"])
+            vias = chunks_of(tr, "VIA ")
+            self.assertEqual([v.cls for v in vias][-1:], [ct.names.index("Power")])
+            for g in chunks_of(tr, "GRDS"):
+                self.assertEqual(len(g.planes), ct.nplanes - 1)
+            g = chunks_of(tr, "GRDS")[-1]
+            self.assertEqual([bytes(p) for p in g.planes],
+                             [bytes(p) for p in r.novia_planes[1:]])
+            self.assertEqual(norm(g.grids), [list(x) for lev in r._grid for x in lev])
+            for p in chunks_of(tr, "PAD "):
+                self.assertIsNotNone(p.cls)
+            boards += 1
+        STATS["classes"] = (boards, checked)
+
+    def test_same_results(self):
+        """Router and TracedRouter (recorded) route a class board identically."""
+        from test_layers import make_board_ml
+        out = []
+        for traced in (False, True):
+            rng = rng_for(47500)
+            nx, ny = 80, 60
+            cls = TracedRouter if traced else gridrouter.Router
+            r = cls(nx, ny, 0.1, max_rips=25, classes=CLASSES, rules=RULES)
+            r.on_warning = lambda *a: None
+            pads, blocks = make_board_ml(47500, False, nx, ny, 8, 2, [0, 1])
+            rec = Recorder(tmp("same_cls.grtrace"), major=2) if traced else None
+            if rec:
+                rec.attach(r)
+            for net in sorted({p[1] for p in pads}):
+                r.set_net(net, cls=rng.choice(list(CLASSES)), allow_fallback=rng.random() < 0.5)
+            route_board(r, nx, pads, blocks)
+            out.append((grids(r), [list(x) for lev in r._grid for x in lev],
+                        [bytes(p) for p in r.novia_planes], bookkeeping(r), dict(r.log),
+                        list(r.failed), r.rips, list(r.fallbacks), r.routes(sizes=True)))
+            if rec:
+                rec.close()
+        for a, b in zip(*out):
+            self.assertEqual(a, b)
+
+    def test_round_trip_and_bytes(self):
+        for kw in ({}, {"edge_safe": False, "merge_levels": True}):
+            f = clss_fields(**kw)
+            b = tf.pack("CLSS", f, 2)
+            self.assertEqual(len(b) % 4, 0)
+            d = tf.parse("CLSS", b, major=2)
+            self.assertEqual(tf.pack("CLSS", d, 2), b)
+            for k, v in f.items():
+                self.assertEqual(norm(getattr(d, k)), norm(v), k)
+        # NSET of a class session: 24 bytes, cls and allow_fallback (18.13)
+        b = tf.pack("NSET", dict(net=3, nflags=tf.N_ALLOW_FALLBACK, via_cost=-1, cls=2), 2)
+        self.assertEqual(b, bytes.fromhex("0300000002000000ffffffff000000000200000000000000"))
+        d = tf.parse("NSET", b, major=2)
+        self.assertEqual((d.cls, d.nflags), (2, tf.N_ALLOW_FALLBACK))
+        # a 16-byte NSET has no class
+        self.assertIsNone(tf.parse("NSET", b[:16], major=2).cls)
+        # a CLSS with an nlev other than the RUN's is corrupt; an index out of range too
+        self.assertGreater(clss_fields()["nlev"], 2)
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("CLSS", tf.pack("CLSS", clss_fields(), 2), nlev=2, major=2)
+        bad = bytearray(tf.pack("CLSS", clss_fields(), 2))
+        struct.pack_into("<i", bad, 16, 7)  # default class 7 of 3
+        with self.assertRaises(tf.CorruptChunk):
+            tf.parse("CLSS", bytes(bad), major=2)
+
+    def test_check_warnings(self):
+        path = tmp("cls_check.grtrace")
+        r = TracedRouter(40, 30, 0.1, classes=CLASSES, rules=RULES)
+        with Recorder(path, major=2) as rec:
+            rec.attach(r)
+            r.set_net(4, cls="Fine")
+        with open(path, "rb") as f:
+            data = f.read()
+        tr = tf.read_trace(data)
+        self.assertEqual(tf.check(tr), [])
+        clss = next(c for c in tr.chunks if c.tag == "CLSS")
+        nset = next(c for c in tr.chunks if c.tag == "NSET")
+        bad = bytearray(data)
+        struct.pack_into("<i", bad, nset.offset + 16 + 16, 9)      # class 9 of 3
+        struct.pack_into("<I", bad, nset.offset + 16 + 4, 4)       # unknown nflags bit
+        w = tf.check(tf.read_trace(bytes(bad)))
+        self.assertTrue(any("class 9 outside" in x for x in w), w)
+        self.assertTrue(any("unknown nflags bits 0x4" in x for x in w), w)
+        # a second CLSS in the session
+        two = bytes(data[:nset.offset]) + bytes(data[clss.offset:nset.offset]) + \
+            bytes(data[nset.offset:])
+        w = tf.check(tf.read_trace(two))
+        self.assertTrue(any("second CLSS" in x for x in w), w)
+
+    def test_major_1_refusals(self):
+        path = tmp("cls1.grtrace")
+        rec = Recorder(path)
+        with self.assertRaises(ValueError) as cm:
+            rec.attach(TracedRouter(20, 20, 0.1, classes=CLASSES))
+        self.assertIn("net classes", str(cm.exception))
+        rec.close()
+        # add_pad(allow_vias=True): refused by 1.0, before it changes anything; 2.0 records it
+        r = TracedRouter(20, 20, 0.1)
+        rec = Recorder(tmp("av1.grtrace"))
+        rec.attach(r)
+        before = (bytes(r.novia), [list(x) for x in r.T])
+        with self.assertRaises(ValueError):
+            r.add_pad(1, (0,), 1.0, 1.0, 0.8, 0.8, 1.2, 1.2, 0, allow_vias=True)
+        self.assertEqual((bytes(r.novia), [list(x) for x in r.T]), before)
+        r.add_pad(1, (0,), 1.0, 1.0, 0.8, 0.8, 1.2, 1.2, 0)
+        rec.close()
+        path = tmp("av2.grtrace")
+        r = TracedRouter(20, 20, 0.1)
+        with Recorder(path, major=2) as rec:
+            rec.attach(r)
+            r.add_pad(1, (0,), 1.0, 1.0, 0.8, 0.8, 1.2, 1.2, 0, allow_vias=True)
+            r.add_pad(2, (0,), 1.5, 1.0, 1.3, 0.8, 1.7, 1.2, 0)
+        pads = [c for c in tf.read_trace(path).chunks if c.tag == "PAD "]
+        self.assertEqual([(c.length, c.data.pflags, c.data.cls) for c in pads],
+                         [(96, tf.P_ALLOW_VIAS, None), (88, 0, None)])
+
+
 class Library(unittest.TestCase):
     def test_traced_library(self):
         L = recorder.load_traced()               # must build: a failure here is a test failure
@@ -1337,6 +2280,12 @@ if __name__ == "__main__":
         print("Router vs TracedRouter: %d boards, %d checkpoints identical" % STATS["same"])
     if "replay" in STATS:
         print("replay: %d boards, %d route_net checkpoints identical to the router" % STATS["replay"])
+    if "replay4" in STATS:
+        print("replay, format 2.0, 4 layers: %d boards, %d route_net checkpoints identical to "
+              "the router" % STATS["replay4"])
+    if "classes" in STATS:
+        print("replay, format 2.0, net classes: %d boards, %d route_net checkpoints identical to "
+              "the router" % STATS["classes"])
     if "prefix_small" in STATS:
         print("prefixes: small file %d bytes, %d prefixes read cleanly" % STATS["prefix_small"])
     if "prefix_large" in STATS:

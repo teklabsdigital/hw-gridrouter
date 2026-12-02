@@ -1,4 +1,4 @@
-# gridrouter trace file format, version 1.0
+# gridrouter trace file format, versions 1.0 and 2.0
 
 A trace file records one routing run of `gridrouter.Router`: the router's
 settings, every search with its A* wavefront, every copper change, every
@@ -8,8 +8,15 @@ between the Python recorder (writer, `gridrouter/recorder.py` and
 reader (`viewer/core`). Each side is implemented from this document alone.
 
 - Name: "gridrouter trace". File extension `.grtrace`.
-- Version: major 1, minor 0. Clarified twice on 2026-11-23 without a version
-  change (see [16](#16-clarifications)).
+- Version 1.0: major 1, minor 0. Clarified twice on 2026-11-23 without a
+  version change (see [16](#16-clarifications)). Sections 1 to 17 describe
+  it.
+- Version 2.0: major 2, minor 0, added on 2026-12-02 for routers with more
+  than two layers and for the router's new features (per-net settings,
+  locks).
+  Section [18](#18-version-20) lists everything it changes;
+  what that section does not change is as in sections 1 to 17. Version 1.0 is
+  unchanged by it: a file written as 1.0 is byte for byte what it was before.
 - The words MUST, MUST NOT, SHOULD and MAY are normative.
 
 Contents:
@@ -31,6 +38,7 @@ Contents:
 15. [Decisions and rationale](#15-decisions-and-rationale)
 16. [Clarifications](#16-clarifications)
 17. [Open points](#17-open-points)
+18. [Version 2.0](#18-version-20)
 
 ---
 
@@ -86,7 +94,8 @@ Contents:
 - **`cell`**: a `u32` holding `layer * nc + idx`, where `nc = nx * ny` and
   `idx = j * nx + i` for grid column `i` and row `j`. `layer` is 0 (F.Cu) or 1
   (B.Cu). This is the router's own encoding (`Router.encode`). A valid cell is
-  `< 2 * nc`.
+  `< 2 * nc`. (In 2.0 `layer` is `0 .. nl - 1` and a valid cell is
+  `< nl * nc`, [18.2](#182-layers-levels-and-vias).)
 - **`align8`**: 0 or 4 zero bytes, whichever makes the next field's payload
   offset a multiple of 8. Because every field before an `align8` ends on a
   4-byte boundary, a reader computes it as `if (off & 7) off += 4;`.
@@ -121,7 +130,7 @@ Contents:
 | Offset | Type | Field | Value |
 |---|---|---|---|
 | 0 | `char[8]` | magic | `"GRTRACE\0"` = `47 52 54 52 41 43 45 00` |
-| 8 | `u16` | major | 1 |
+| 8 | `u16` | major | 1 (2 for a 2.0 file, [18](#18-version-20)) |
 | 10 | `u16` | minor | 0 |
 | 12 | `u32` | flags | 0 (reserved; readers of 1.x ignore it) |
 | 16 | `f64` | open_time | Unix time (seconds since 1970-01-01 UTC, `time.time()`) when the file was opened |
@@ -235,7 +244,9 @@ reader is not required to check any of them.
 | `BRD ` | see [7.18](#718-brd--kicad-board) |
 
 Bounds that refer to `nx`, `ny` or `nc` use the `RUN ` of the chunk's session
-([6](#6-order-guarantees) rule 3).
+([6](#6-order-guarantees) rule 3). In a 2.0 file every bound written here
+with `2 * nc` or "layer 0 or 1" holds with `nl * nc` and "layer `< nl`"
+instead; [18.6](#186-other-chunks-and-bounds) lists them.
 
 Values that are **not** bounded, because the router accepts them:
 
@@ -335,7 +346,8 @@ Used by `SRCH`, `CMIT`, `VIA `:
 - Router layer 0 = F.Cu, layer 1 = B.Cu. The `RUN ` chunk carries the
   canonical KiCad names of the two layers (`layer_name[2]`), normally
   `"F.Cu"` and `"B.Cu"`; a viewer maps router layer `k` to the `BRD ` layer
-  with that name.
+  with that name. (2.0: `nl` layers and `layer_name[nl]`,
+  [18.2](#182-layers-levels-and-vias).)
 - Router net numbers are positive integers chosen by the user of `Router`.
   They are **not** KiCad net codes; see [7.2](#72-nets-router-net-names) and
   [7.18](#718-brd--kicad-board).
@@ -360,6 +372,12 @@ these methods. The table is normative for the writer.
 | `add_pad` | `PAD ` | only at the **outermost** level |
 | `claim_rect`, `block_rect`, `block_cells` | `RECT` | only at the **outermost** level |
 | `claim_disc` | `DISC` | only at the **outermost** level |
+| `set_net` (2.0 only) | `NSET` | always, when the call returns ([18.11](#1811-nset-net-settings)) |
+| `lock`, `unlock` (2.0 only) | `LOCK` | always, when the call returns ([18.12](#1812-lock-lock-and-unlock)) |
+| `add_fixed_segment`, `add_fixed_via` (2.0 only) | `FIXD` | always, when the call returns ([18.15](#1815-fixd-fixed-copper)) |
+| `reserve` (2.0 only) | `RSRV` | always, when the call returns ([18.16](#1816-rsrv-and-rlse-reservations)) |
+| `release` (2.0 only) | `RLSE` | always, when the call returns; `release_net` writes one `RLSE` per reservation it releases ([18.16](#1816-rsrv-and-rlse-reservations)) |
+| `block_vias` (2.0 only) | `BVIA` | always, when the call returns ([18.17](#1817-bvia-block_vias)) |
 
 "Outermost" means no other overridden method of the same router is active on
 the call stack. Checked against `gridrouter/__init__.py`:
@@ -398,6 +416,11 @@ and `END ` are written when the user of the recorder asks for them
 (`Recorder.attach`, `grids`, `mark`, `phase`, `routes`, `dump_board`,
 `close`).
 
+**Version.** The recorder writes the major version its caller chose when it
+created it (`Recorder(path, major=1)`, the default, or `major=2`). A major-1
+recorder writes exactly the 1.0 chunks of this section, and refuses a router
+or a call that 1.0 cannot describe ([18.7](#187-choosing-the-version)).
+
 ---
 
 ## 6. Order guarantees
@@ -435,7 +458,9 @@ A writer MUST produce, and a reader MAY rely on, the following.
    sequence is: 1 to 4 `SRCH` attempts in the order (`wide` argument, not
    relaxed), (thin, not relaxed), (`wide` argument, relaxed), (thin, relaxed),
    the relaxed ones only if the router has been snapshotted and while
-   `Router.rips < MAX_RIPS`. "Snapshotted" means a `SNAP` earlier in the
+   `Router.rips < MAX_RIPS` (in 2.0 also while the net's own rips since the
+   snapshot are below its `NSET` `max_rips`, when it has one:
+   [18.11](#1811-nset-net-settings)). "Snapshotted" means a `SNAP` earlier in the
    session, or a `snapshot()` made before the recorder attached, which the
    file does not show; so relaxed searches can occur in a session that has no
    `SNAP` chunk. After
@@ -466,7 +491,9 @@ fixed parts (informative, they must agree with the tables).
 ### 7.1 `RUN ` router settings
 
 Written by `Recorder.attach(router, …)`. Values are the router's at attach
-time.
+time. (2.0 adds the layer count, the level count, a step row per layer, the
+layer-change costs, the layer modes and a name per layer:
+[18.3](#183-run--in-20).)
 
 Fixed part: 168 bytes. `struct`: `"<17iI12d"`.
 
@@ -598,7 +625,8 @@ r_t, r_w` (offsets 0, 4, 8, 12, 16, 20). Radii in cells.
 | 24 | `u32` | ctx | see [4.2](#42-ctx-where-a-call-happened); 0 with the current `Router` |
 | 28 | `u32` | route_id | `NONE32` unless inside `route_net` |
 
-A via occupies both router layers. It is drawn at cell `(i, j)` with
+A via occupies both router layers (in 2.0 every router layer: it is a
+through via). It is drawn at cell `(i, j)` with
 `RUN `.`via_dia` / `via_drill`. `(i, j)` can lie outside the grid; the chunk
 is still valid ([3.4](#34-value-bounds)).
 
@@ -608,7 +636,8 @@ Payload: `u32 reserved` (4 bytes; the chunk is padded to 8). Immediately
 followed by a `GRDS` with `which = 1`.
 
 Meaning: everything committed so far becomes permanent (no later `rip` removes
-it); `Router.log` is cleared and `Router.rips` is reset to 0.
+it); `Router.log` is cleared and `Router.rips` is reset to 0. In 2.0 every
+lock ends too ([18.12](#1812-lock-lock-and-unlock)).
 
 ### 7.8 `GRDS` occupancy grids
 
@@ -631,6 +660,9 @@ user code); treat any non-zero value as "forbidden".
 "Readers MUST check `nc`" means: a `GRDS` whose `nc` differs from `nx * ny`
 of its session's `RUN ` is a **corrupt** chunk. The reader reports it and
 skips it ([3.3](#33-general-chunk-rules)); its grids are not used.
+
+In 2.0 the chunk holds `nl * nlev` grids and says so itself:
+[18.4](#184-grds-in-20).
 
 ### 7.9 `RNB ` route_net begins
 
@@ -685,7 +717,8 @@ the exception.
 ### 7.11 `SRCH` one search
 
 One per `search(net, sources, targets, wide, goal, max_cost, via_goal, relax)`
-call, written when it returns (or raises).
+call, written when it returns (or raises). (2.0 adds the query of the general
+search and the search status: [18.5](#185-srch-in-20).)
 
 Fixed part: 96 bytes. `struct`: `"<IIIiIiiiqqqdIIIIIIII"`.
 
@@ -880,7 +913,7 @@ How the viewer draws a `CMIT` (all of it belongs to `copper_id`):
 |---|---|---|---|
 | 0 | `u32` | route_id | the active `route_net`, or `NONE32` for a direct call |
 | 4 | `u32` | n | `len(drop)` |
-| 8 | `i32[n]` | nets | for each name: the net number of `Router.log[name][0]`, i.e. the net that will be ripped; `-1` if the name has no log entry (nothing is ripped for it) |
+| 8 | `i32[n]` | nets | for each name: the net number of `Router.log[name][0]`, i.e. the net that will be ripped; `-1` if the name has no log entry (nothing is ripped for it), or in 2.0 if that net is locked ([18.12](#1812-lock-lock-and-unlock)) |
 | … | `n × str` | names | `drop`, in order |
 
 Inside `route_net`, every `RBLD` also marks one increment of `Router.rips`
@@ -1236,6 +1269,7 @@ open file
 read 24 bytes; fewer than 24 → "not written yet" (retry later; see below)
 check magic == "GRTRACE\0"            else: not a trace file (reject)
 check major == 1                      else: unsupported version (reject)
+    (a reader that implements 2.0: major is 1 or 2, see 18.8)
 (minor may be anything; flags ignored)
 
 off = 24
@@ -1350,7 +1384,17 @@ a `DROP` not preceded by its chunks (rule 8).
 - **Major version** changes for anything else: a field moved, resized or with
   changed meaning, a change to the header or chunk framing. A reader rejects
   a major version it does not know.
-- Writers write the lowest version whose features they use.
+- **Which version a writer writes** (amended 2026-12-02; it said "the lowest
+  version whose features they use"). The writer writes the major version its
+  caller chose when the file was created (`Recorder(path, major=…)`, default
+  1), always with minor 0. A major-1 writer never writes a field of a later
+  version, so a 1.0 file stays exactly as it was; it refuses, with a plain
+  error, a router or a call that 1.0 cannot describe
+  ([18.7](#187-choosing-the-version)). A major-2 writer writes 2.0 for every
+  router, also one that 1.0 could describe. There is no 1.1: the features
+  that needed new fields went into 2.0.
+- A reader that implements 2.0 reads 1.x and 2.0 files; a reader that
+  implements only 1.x rejects 2.0 as an unsupported version.
 
 ---
 
@@ -1455,6 +1499,12 @@ Known gaps, by design or because the recorder cannot see them:
    drives two routers at once, only the attached one is recorded.
 10. **Rounding.** Board positions computed with [9](#9-coordinates) can differ
     by 1 nm from what `kicad.emit` writes.
+11. **Warnings.** `Router.warnings` and the `on_warning` calls (`rip_budget`,
+    `net_rip_budget`, `rip_cycle`, `plane_split`, ...) are not recorded; no
+    chunk carries them. Their causes are: the rip counts (`RNE `, `SRCH`
+    `rips_at_call`), the per-net budgets (`NSET`) and the rip-ups (`RBLD` with
+    its `route_id`, the `RNB ` net and the relaxed `SRCH` path before it), from
+    which a reader can find the same budgets and rip cycles.
 
 ---
 
@@ -1644,6 +1694,13 @@ valid as before (the router rejects larger grids). A reader MAY reject a
 larger `RUN ` as corrupt, and both readers now do, so a file cannot make a
 reader size per-cell arrays beyond what the router could have used.
 
+**2026-12-02.** Version 2.0 added ([18](#18-version-20)), for routers with 2
+to 8 layers. Section [11](#11-versioning) is amended: the writer writes the
+major version its caller chose, not the lowest one its features need, and a
+major-1 writer refuses what 1.0 cannot describe. Nothing in 1.0 changed: no
+byte layout, field, size or number, and the recorder's 1.0 output is byte for
+byte what it was. Pointers to section 18 were added where 2.0 differs.
+
 ---
 
 ## 17. Open points
@@ -1672,10 +1729,1026 @@ Settled points keep their numbers, because code comments refer to them.
    fields to `SRCH` must first say how the end of the encoded data is found
    (for example, a length inside the encoding). The Python reader keeps all
    bytes after `path` as the encoded data; the C++ reader ignores them.
-   Nothing written today is affected (`enc = 0`).
+   Nothing written today is affected (`enc = 0`). In 2.0 the question does
+   not arise: a 2.0 `SRCH` states the size of its fixed part (`fixed_len`),
+   and later 2.x fields go there, before the arrays
+   ([18.5](#185-srch-in-20)).
 8. *Settled 2026-11-23 (second pass):* PADINFO `fp` is never `-1`
    ([7.18](#718-brd--kicad-board)). `gridrouter/kicad_trace.py` writes a
    pad only while it walks the pads of a footprint, with that footprint's
    index. The C++ reader also accepts `-1`, which is allowed.
 
 Only point 7 is open.
+
+---
+
+## 18. Version 2.0
+
+Version 2.0 (major 2, minor 0) records a router with `nl` layers, 2 to 8.
+It changes three chunk layouts (`RUN `, `GRDS`, `SRCH`), adds eight chunks
+(`NSET`, the per-net settings of `Router.set_net`, `LOCK`, the locks of
+`Router.lock` / `unlock`, `CLSS`, the class table of a router with net
+classes, [18.13](#1813-net-classes), `PLNE`, the links layers and planes
+of a router that has them, [18.14](#1814-links-layers-and-planes), `FIXD`,
+one piece of fixed copper, [18.15](#1815-fixd-fixed-copper), `RSRV` and `RLSE`,
+a reservation made and released, [18.16](#1816-rsrv-and-rlse-reservations), and
+`BVIA`, a no-via area, [18.17](#1817-bvia-block_vias)) and generalises the
+bounds of the others from two layers to `nl`. Everything this section does
+not change is as in sections 1 to 17: the header (with major 2), the chunk
+framing, the tags, the ids, `ctx`, the emission rules of section 5, the order
+guarantees of section 6, the copper state of section 8, the coordinates and
+the reader algorithm.
+
+### 18.1 What changes
+
+| Where | 1.0 | 2.0 |
+|---|---|---|
+| header | major 1 | major 2 |
+| `RUN ` | 2 layers, `step[2 * nd]`, one `via_cost`, `layer_name[2]` | adds `nl`, `nlev`; `step[nl * nd]`; `layer_cost[nl * nl]`; `layer_mode[nl]`; `layer_name[nl]` ([18.3](#183-run--in-20)) |
+| `GRDS` | `T0 T1 W0 W1 novia` | carries `nl` and `nlev`, then `nl * nlev` grids and `novia` ([18.4](#184-grds-in-20)) |
+| `SRCH` | 96-byte fixed part | 136-byte fixed part with the query and the status; a `ban` array ([18.5](#185-srch-in-20)) |
+| cells, layers | layer 0 or 1; cell `< 2 * nc` | layer `< nl`; cell `< nl * nc` ([18.6](#186-other-chunks-and-bounds)) |
+| `NSET` | (none) | new: one net's settings after a `set_net` call, its own rip budget included ([18.11](#1811-nset-net-settings)) |
+| `LOCK` | (none) | new: one `lock` or `unlock` call ([18.12](#1812-lock-lock-and-unlock)); a locked net changes what `SNAP` and `RBLD` mean for it |
+| `CLSS` | (none) | new: the class table of a router with net classes; such a router also writes a class in `NSET`, `CMIT`, `VIA ` and `PAD `, its no-via planes in `GRDS` and its search's plane in `SRCH` ([18.13](#1813-net-classes)) |
+| `PLNE` | (none) | new: the links layers and planes of a router that has them; such a router also writes a 152-byte `SRCH` fixed part with the links mask, via bans and seeds, and `use_links` in `NSET` ([18.14](#1814-links-layers-and-planes)) |
+| `FIXD` | (none) | new: one piece of fixed copper (`add_fixed_segment`, `add_fixed_via`): permanent copper that no `RIP ` removes; a `CMIT` may end on it with a stub to its centre line ([18.15](#1815-fixd-fixed-copper)) |
+| `RSRV`, `RLSE` | (none) | new: a reservation made (`reserve`) and released (`release`, `release_net`); a `CMIT` of its net may make it used, a `RIP ` of its net restores it, a `SNAP` ends a used one ([18.16](#1816-rsrv-and-rlse-reservations)) |
+| `BVIA` | (none) | new: a no-via area (`block_vias`) on every no-via plane ([18.17](#1817-bvia-block_vias)) |
+
+### 18.2 Layers, levels and vias
+
+- **Layers.** Router layers are numbered `0 .. nl - 1`. A `cell` is
+  `layer * nc + idx` as in [1.3](#13-composite-notations); a valid cell is
+  `< nl * nc`. In a layer bitmask bit `k` is router layer `k`, `k < nl`.
+- **Names.** Router layer `k` maps to the `BRD ` layer named
+  `RUN `.`layer_name[k]` ([9](#9-coordinates)). The recorder writes the
+  router's own names (`Router.layer_names`): by default `"F.Cu"` for layer 0,
+  `"B.Cu"` for the last layer and `"In1.Cu"`, `"In2.Cu"`, … between them, in
+  order.
+- **Levels.** `nlev` grids per layer. Level 0 is `T` (thin track), level 1 is
+  `W` (wide track or via). The grid number of (level, layer) is
+  `g = level * nl + layer`; at `nl = 2`, `nlev = 2` the order is the 1.0
+  order `T0 T1 W0 W1`. A router without net classes has `nlev = 2`; a router
+  with net classes has one level per victim kind of its class table, 2 to 8,
+  and level 0 / 1 are then that table's levels, not `T` / `W`
+  ([18.13](#1813-net-classes)).
+- **Layer modes** (`layer_mode[k]`): 0 `route`, 1 `links`, 2 `none`. A
+  `links` layer is searched like a `route` layer, except that a search may
+  restrict its states there to the layer's links mask
+  ([18.14](#1814-links-layers-and-planes)). A
+  `none` layer is never part of a search path, but vias claim it and are
+  checked against it.
+- **Vias.** Every via is a through via: it claims all `nl` layers (and the
+  `novia` disc), and a via may go in only where every layer is free for its
+  net at level 1 (`W`) and `novia` is 0. In a path, two consecutive cells on
+  different layers `l` and `m` at the same `idx` are a layer change, `l` and
+  `m` need not be adjacent, and the search charged `layer_cost[l][m]` for it,
+  or the shifted cost of a per-search via cost ([18.5](#185-srch-in-20),
+  `via_cost`).
+
+### 18.3 `RUN ` in 2.0
+
+Fixed part: 176 bytes, `struct` `"<17iI12dii"`: the 168 bytes of
+[7.1](#71-run--router-settings), unchanged in position and type, then:
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 168 | `i32` | nl | number of layers, `2 <= nl <= 8` |
+| 172 | `i32` | nlev | number of levels per layer, `2 <= nlev <= 8`; 2 for a router without net classes ([18.13](#1813-net-classes)) |
+
+Changed meanings of 1.0 fields:
+
+- `via_cost` is `Router.VIA_COST`, the router's base via cost. The cost the
+  search charges for each layer change is in `layer_cost` below; a search
+  with its own via cost shifts that table by the difference to this base
+  ([18.5](#185-srch-in-20)).
+- `r_track`, `r_wide`, `r_via`, `pad_clear` and `edge_margin` hold their
+  values for levels 0 (T) and 1 (W), as in 1.0. For a router with net classes
+  they are the default class's values on levels 0 and 1 (`r_wide`, `track_wide`:
+  the widest class's), and the class table is in `CLSS`
+  ([18.13](#1813-net-classes)).
+- With `has_edge_margin`, the frame is `BLOCK` on every layer, not only on
+  two.
+
+Variable part, starting at offset 176:
+
+| Field | Type | Meaning |
+|---|---|---|
+| dirs | `i32[3 * nd]` | as in 1.0 |
+| step | `i32[nl * nd]` | `STEP[0]`, then `STEP[1]`, … `STEP[nl - 1]`: the cost per direction on each layer |
+| turn | `i32[(nd + 1) * nd]` | as in 1.0 |
+| layer_cost | `i32[nl * nl]` | row-major, `[from * nl + to]`: the cost of a layer change from layer `from` to layer `to`. The diagonal is written as the router holds it and is never used |
+| layer_mode | `u32[nl]` | 0 `route`, 1 `links`, 2 `none` ([18.2](#182-layers-levels-and-vias)) |
+| producer | `str` | as in 1.0 |
+| layer_name | `nl × str` | canonical KiCad name of each router layer, in layer order |
+
+### 18.4 `GRDS` in 2.0
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `u32` | which | as in 1.0 (0 live grids, 1 the snapshot) |
+| 4 | `u32` | nc | `nx * ny` of the current `RUN ` |
+| 8 | `u32` | nl | layers of the current `RUN ` |
+| 12 | `u32` | nlev | levels of the current `RUN ` |
+| 16 | `str` | label | |
+| A | `nl * nlev × i32[nc]` | grids | grid `g = level * nl + layer` at `A + 4 * g * nc` |
+| A + 4 * nl * nlev * nc | `u8[nc]` | novia | as in 1.0 |
+
+`A = 16 + 4 + ((label_len + 3) & ~3)`. Total payload
+`A + (4 * nl * nlev + 1) * nc`; a router with net classes appends its other
+no-via planes, `(nplanes - 1) × u8[nc]` after `novia`
+([18.13](#1813-net-classes)), which a reader that does not know them ignores. Grid values as in 1.0. A `GRDS` whose `nc`,
+`nl` or `nlev` differs from its session's `RUN ` is a **corrupt** chunk, as
+for `nc` in [7.8](#78-grds-occupancy-grids). For `which = 1` the grids are
+the snapshot grids (`Router.hardT`, `hardW` per layer, and `hard_novia`).
+
+### 18.5 `SRCH` in 2.0
+
+Fixed part: 136 bytes. `struct` `"<IIIiIiiiqqqdIIIIIIIIiiIiqIIII"`. Offsets 0 to
+91 are those of [7.11](#711-srch-one-search), with the same meanings; the
+`reserved` field at 92 becomes `fixed_len`:
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 92 | `u32` | fixed_len | size of the fixed part in bytes: 136 in 2.0. The variable part starts at payload offset `fixed_len` |
+| 96 | `i32` | level | the grid level the track cells were searched on (`Router.search`: 1 if `wide`, else 0) |
+| 100 | `i32` | via_level | the level a via site was checked on, on every layer (1) |
+| 104 | `u32` | layer_mask | bit `k`: layer `k` could be a search state (`Router.search`: every layer, `(1 << nl) - 1`). Layers of mode `none` never are, whatever the mask |
+| 108 | `i32` | via_cost | the search's own via cost, or `-1`: none. With `-1` a layer change from `l` to `m` costs `RUN `.`layer_cost[l][m]`. With `via_cost >= 0` it costs `max(0, via_cost + layer_cost[l][m] - RUN `.`via_cost)`: the search's via cost replaces the router's base via cost (`RUN `.`via_cost`) and keeps each layer pair's extra over that base. With the default `layer_cost` (the base everywhere) this is `via_cost` itself |
+| 112 | `i64` | max_expand | the search stopped after this many expanded states; 0 = no limit |
+| 120 | `u32` | nban | number of banned cells |
+| 124 | `u32` | status | how the search ended: 0 exhausted, 1 found a path, 2 stopped at `max_cost`, 3 stopped at `max_expand`; `NONE32` if the call raised (`error`) |
+| 128 | `u32` | qflags | bit 0 `no_via` (no layer change, and `via_goal` ends only at a target); other bits 0 |
+| 132 | `u32` | via_plane | the no-via plane a via site was checked on: 0 (`novia`) for a router without net classes; the class's plane for one with them ([18.13](#1813-net-classes)) |
+
+The `flags` bits are those of 1.0. `wide` is still the `wide` argument;
+`level` is the level that was searched.
+
+Variable part, starting at payload offset `fixed_len`, in this order:
+
+| Field | Type | Present |
+|---|---|---|
+| src | `cell[nsrc]` | always |
+| tgt | `cell[ntgt]` | always |
+| ban | `cell[nban]` | always: cells no state of the search could be on |
+| path | `cell[npath]` | always |
+| trace_cell | `cell[ntrace]` | `enc = 0` |
+| trace_d | `i32[ntrace]` | `enc = 0` and `has_costs` |
+
+Payload size with `enc = 0`: `fixed_len + 4 * (nsrc + ntgt + nban + npath +
+ntrace) + (has_costs ? 4 * ntrace : 0)`. A `SRCH` whose `fixed_len` is less
+than 136 or not a multiple of 8 is corrupt. The trace semantics, repeats and
+the consistency rules of [7.11](#711-srch-one-search) hold with `nl * nc` in
+place of `2 * nc`. With `enc != 0` the encoded trace runs from the end of
+`path` to the end of the payload, as in 1.0.
+
+`Router.search` in this version always writes `via_level = 1`, every layer
+in `layer_mask`, `max_expand = 0` and `nban = 0`, except on a router with
+links layers or planes, whose searches write the layer mask and bans they ran
+with and a 152-byte fixed part ([18.14](#1814-links-layers-and-planes)); when `search` gets these
+arguments, the recorder writes their values here. `via_cost` and `qflags`
+bit 0 are the values the search ran with: its `via_cost` and `no_via`
+arguments, or, where an argument is `None`, the net's settings
+([18.11](#1811-nset-net-settings)); `-1` and 0 when neither is set. A search
+with `no_via` never changes layer, so its `path` stays on one layer and
+`new_via` is never set; `check` warns about one that does either.
+
+### 18.6 Other chunks and bounds
+
+Every other chunk keeps its 1.0 layout. Their layer fields and bounds become:
+
+| Chunk | 2.0 |
+|---|---|
+| `PAD ` | `layers`: bitmask over `nl` layers |
+| `RECT` | `layers`: bitmask over `nl` layers; op 1 (`block_rect`): `(1 << nl) - 1`; `levels`: bitmask over `nlev` levels |
+| `DISC` | `layer < nl` |
+| `VIA ` | a through via on every layer ([18.2](#182-layers-levels-and-vias)) |
+| `CMIT` | every `path` entry `< nl * nc`; every stub `layer < nl`; a layer change may go between any two layers |
+| `RNB ` | pad `layers`: bitmask over `nl` layers |
+| `ROUT` | every segment `layer < nl` |
+| `SRCH` | every `path`, `ban` and `trace_cell` entry `< nl * nc`; `ntrace_total <= nl * nc`; `src` and `tgt` entries `< nl * nc` when `error` is clear |
+| `RUN ` | `2 <= nl <= 8`; `2 <= nlev <= 8`; every `layer_mode <= 2`; the 1.0 bounds |
+| `GRDS` | `nc`, `nl` and `nlev` equal the session's `RUN ` |
+| `NSET` | `via_cost >= -1`; `nflags` uses only bits 0 and 3 (bit 1 too in a session with `CLSS`, bit 2 too in a session with links layers); `max_rips < 2^31`, and 0 when bit 3 is clear ([18.11](#1811-nset-net-settings), [18.13](#1813-net-classes), [18.14](#1814-links-layers-and-planes)) |
+| `CLSS` | its `nlev` equals the session's `RUN `; class indices `< nclass`; levels `< nlev`; planes `< nplanes`, `1 <= nplanes <= 8` ([18.13](#1813-net-classes)) |
+| `LOCK` | `0 < net < BLOCK`; `op <= 1` ([18.12](#1812-lock-lock-and-unlock)) |
+| `PLNE` | every entry `layer < nl`; `nkind` equals the `CLSS` class count (2 without `CLSS`); masks of `nc` bytes ([18.14](#1814-links-layers-and-planes)) |
+| `SRCH` with `fixed_len >= 152` | every `vban` and `seed` entry `< nc`; `links_mask` only bits of layers with a links entry in `PLNE` ([18.14](#1814-links-layers-and-planes)) |
+| `FIXD` | `0 < net < BLOCK`; `kind <= 1`; a segment's `layer < nl`, a via's `-1`; `width > 0`; a via's `0 < drill < width`; `cls` `-1` or `< nclass` ([18.15](#1815-fixd-fixed-copper)) |
+| `RSRV` | `rid > 0`, greater than every earlier `rid` of the session; `0 < net < BLOCK`; `kind <= 1`; `nrad` = `nlev` for kind 0 (each radius `0..255`) and 0 for kind 1; kind 1 `layers` only bits `< nl` and `0 <= i0 <= i1 < nx`, `0 <= j0 <= j1 < ny`; every cell `< nl * nc` ([18.16](#1816-rsrv-and-rlse-reservations)) |
+| `RLSE` | `rid` a live reservation of the session, `net` its net ([18.16](#1816-rsrv-and-rlse-reservations)) |
+| `BVIA` | `0 < net < BLOCK` or `net = BLOCK`; `1 <= nplanes <= 8`; `0 <= i0 <= i1 < nx`, `0 <= j0 <= j1 < ny` ([18.17](#1817-bvia-block_vias)) |
+
+The readers check what they check in 1.0, with these bounds; the Python
+reader also treats a `RUN ` outside the `nl`, `nlev` and `layer_mode` bounds
+as corrupt.
+
+### 18.7 Choosing the version
+
+- `Recorder(path, major=1)` is the default; `major=2` writes 2.0. The
+  version is chosen when the recorder is created and holds for the whole
+  file. The header carries it.
+- A **major-1** recorder raises a plain `ValueError`, and writes nothing,
+  when it is asked to record what 1.0 cannot describe:
+  - `attach` of a router with more than 2 layers, a layer of mode other than
+    `route`, or layer-change costs that differ by direction
+    (`layer_cost[0][1] != layer_cost[1][0]`). A 2-layer router with equal
+    costs both ways is recorded as 1.0, with that cost as `via_cost` and its
+    two step rows;
+  - once the router has them: a router with net classes, and a search that
+    uses a query field of [18.5](#185-srch-in-20) with a value other than the
+    one `Router.search` writes when nothing is set (`via_level = 1`, every
+    layer, `via_cost = -1`, `max_expand = 0`, no bans, `qflags = 0`);
+  - per-net settings: `attach` of a router that has a net with a setting
+    other than its default, a `set_net` call that would leave one, and a
+    `search`, `route_net` or `drop_to_plane` call that would search with
+    `no_via` or a via cost of its own (from its arguments or the net's
+    settings). A rip budget of its own (`set_net(max_rips=)`) is such a
+    setting. The call is refused before it changes anything: `set_net`
+    changes no setting, `route_net` writes no `RNB ` and routes nothing. A
+    `set_net` call that leaves every setting at its default is accepted and
+    writes nothing;
+  - locks: `attach` of a router that has a locked net, and every `lock` or
+    `unlock` call (also one that would change nothing). The call is refused
+    before it changes anything: no net is locked or unlocked;
+  - net classes: `attach` of a router with a class table (`classes=`), and an
+    `add_pad` call with `allow_vias=True` (also on a router without classes).
+    The `add_pad` call is refused before it changes anything;
+  - links layers and planes: `attach` of a router with a layer of mode
+    `links` or a plane, also on a layer of mode `none`
+    ([18.14](#1814-links-layers-and-planes));
+  - fixed copper: `attach` of a router that has fixed copper, and every
+    `add_fixed_segment` or `add_fixed_via` call. The call is refused before it
+    changes anything: no copper is laid ([18.15](#1815-fixd-fixed-copper));
+  - reservations: `attach` of a router that has a reservation, and every
+    `reserve`, `release` or `release_net` call (also one that would change
+    nothing). The call is refused before it changes anything
+    ([18.16](#1816-rsrv-and-rlse-reservations));
+  - no-via areas: every `block_vias` call, refused before it changes anything
+    ([18.17](#1817-bvia-block_vias)).
+
+  The message names the reason and says to use `major=2`.
+- A **major-2** recorder records any router, also a 2-layer router that 1.0
+  could describe; it then writes `nl = 2`, `nlev = 2`, every `layer_cost`
+  equal to `via_cost` and two `route` layers.
+
+### 18.8 Reading
+
+- A reader that implements 2.0 accepts major 1 and major 2 and rejects any
+  other major. It reads each chunk with the layout of the file's major.
+- The Python reader (`gridrouter/tracefile.py`: `read_trace`, `check`,
+  `replay` and the command line) implements 2.0. On a 2.0 file `replay` gives
+  edges for every layer, and `check` applies the bounds of
+  [18.6](#186-other-chunks-and-bounds).
+- The viewer reads 1.x only. It refuses a 2.0 file as an unsupported version,
+  with a plain message that says the trace uses format 2.0 and that the
+  viewer reads format 1 traces. Viewer support for 2.0 is separate work.
+
+### 18.9 Room for later 2.x minors
+
+Later router features may be recorded by a 2.x minor. The format leaves this
+room for them, and a 2.0 reader handles each case by the rules it already
+follows:
+
+- **New chunk tags** for new state-changing calls. A reader skips an
+  unknown tag ([3.3](#33-general-chunk-rules)). The calls of this release
+  already have their tags in 2.0 itself: `NSET`
+  ([18.11](#1811-nset-net-settings)), `LOCK`
+  ([18.12](#1812-lock-lock-and-unlock)), `CLSS` ([18.13](#1813-net-classes)),
+  `PLNE` ([18.14](#1814-links-layers-and-planes)), `FIXD`
+  ([18.15](#1815-fixd-fixed-copper)), `RSRV` and `RLSE`
+  ([18.16](#1816-rsrv-and-rlse-reservations)) and `BVIA`
+  ([18.17](#1817-bvia-block_vias)).
+- **New `SRCH` arrays.** A `SRCH` with `fixed_len >= 152` has two more arrays
+  after `ban` ([18.14](#1814-links-layers-and-planes)); a reader that reads a
+  fixed part of 152 bytes or more reads them, and only the recorder of a router
+  with links layers or planes writes one.
+- **New per-net settings** are appended to `NSET` after its last field
+  ([18.11](#1811-nset-net-settings)). 2.0 itself has the net class and the
+  fallback permission there ([18.13](#1813-net-classes)), and the rip budget
+  in the 16 bytes every `NSET` has (`nflags` bit 3 and the field at offset 12).
+- **New `SRCH` query fields** go into the fixed part: a later minor writes a
+  larger `fixed_len` and its fields after offset 136. A 2.0 reader reads the
+  fields it knows and starts the arrays at `fixed_len`.
+- **New `RUN ` fields** are appended after `layer_name`, and new fields of
+  other chunks after their last field ([3.3](#33-general-chunk-rules)).
+- **More than two levels** (net classes): `nlev` and the `GRDS` grid count
+  are in the file, so a reader sizes the grids from them; the per-level
+  settings are in `CLSS` ([18.13](#1813-net-classes)).
+- New `qflags`, `flags` and `layer_mode` values; a reader shows an unknown
+  layer mode as unknown.
+
+### 18.10 Worked example
+
+A 2.0 file header opened at Unix time 1795392000.25, a `RUN ` at t = 0.5 s and
+a `GRDS` at t = 0.75 s: 416 bytes. The router is 2 x 1 cells (`nc = 2`) with
+one direction, `(1, 0, 10)`, and three layers: F.Cu (route, step 10), In1.Cu
+(none, step 16) and B.Cu (route, step 10). Layer changes cost 250 between
+neighbours and 300 from F.Cu to B.Cu. The other settings are the `Router`
+defaults with no edge margin, `producer` is empty.
+
+```
+offset  bytes                     meaning
+0000    47 52 54 52 41 43 45 00   magic "GRTRACE\0"
+0008    02 00 00 00 00 00 00 00   major 2, minor 0, flags 0
+0010    00 00 10 80 e0 c0 da 41   open_time = 1795392000.25 (f64)
+0018    52 55 4e 20 20 01 00 00   tag "RUN ", len = 288
+0020    00 00 00 00 00 00 e0 3f   t = 0.5
+0028    02 00 00 00 01 00 00 00   nx = 2, ny = 1
+0030    01 00 00 00 00 00 00 40   nd = 1, block = 1 << 30
+0038    fa 00 00 00 96 00 00 00   via_cost = 250, rip_cost = 150
+0040    90 01 00 00 0a 00 00 00   max_rips = 400, h_max = 10
+0048    04 00 00 00 1e 00 00 00   h_min = 4, h_off = 30
+0050    03 00 00 00 05 00 00 00   r_track = (3, 5)
+0058    05 00 00 00 07 00 00 00   r_wide = (5, 7)
+0060    05 00 00 00 07 00 00 00   r_via = (5, 7)
+0068    08 00 00 00 00 00 00 00   r_via_space = 8, flags = 0
+0070    9a 99 99 99 99 99 b9 3f   cell = 0.1
+0078    00 00 00 00 00 00 00 00   origin_x = 0
+0080    00 00 00 00 00 00 00 00   origin_y = 0
+0088    9a 99 99 99 99 99 c9 3f   track = 0.2
+0090    00 00 00 00 00 00 e0 3f   track_wide = 0.5
+0098    33 33 33 33 33 33 d3 3f   pad_clear[0] = 0.3
+00a0    00 00 00 00 00 00 e0 3f   pad_clear[1] = 0.5
+00a8    9a 99 99 99 99 99 d9 3f   pad_novia = 0.4
+00b0    00 00 00 00 00 00 00 00   edge_margin[0] = 0
+00b8    00 00 00 00 00 00 00 00   edge_margin[1] = 0
+00c0    33 33 33 33 33 33 e3 3f   via_dia = 0.6
+00c8    33 33 33 33 33 33 d3 3f   via_drill = 0.3
+00d0    03 00 00 00 02 00 00 00   nl = 3, nlev = 2
+00d8    01 00 00 00 00 00 00 00   dirs: dx = 1, dy = 0
+00e0    0a 00 00 00 0a 00 00 00   dirs: cost 10; step: layer 0 = 10
+00e8    10 00 00 00 0a 00 00 00   step: layer 1 = 16, layer 2 = 10
+00f0    00 00 00 00 00 00 00 00   turn: row 0 = 0, row 1 (start) = 0
+00f8    00 00 00 00 fa 00 00 00   layer_cost[0] = (0, 250,
+0100    2c 01 00 00 fa 00 00 00                    300); [1] = (250,
+0108    00 00 00 00 fa 00 00 00                    0, 250);
+0110    2c 01 00 00 fa 00 00 00                    [2] = (300, 250,
+0118    00 00 00 00 00 00 00 00                    0); layer_mode[0] = 0 route
+0120    02 00 00 00 00 00 00 00   layer_mode[1] = 2 none, [2] = 0 route
+0128    00 00 00 00 04 00 00 00   producer = ""; layer_name[0]: length 4
+0130    46 2e 43 75 06 00 00 00   "F.Cu"; layer_name[1]: length 6
+0138    49 6e 31 2e 43 75 00 00   "In1.Cu" + 2 bytes str padding
+0140    04 00 00 00 42 2e 43 75   layer_name[2]: length 4, "B.Cu" (payload ends; no chunk padding)
+0148    47 52 44 53 46 00 00 00   tag "GRDS", len = 70
+0150    00 00 00 00 00 00 e8 3f   t = 0.75
+0158    00 00 00 00 02 00 00 00   which = 0, nc = 2
+0160    03 00 00 00 02 00 00 00   nl = 3, nlev = 2
+0168    00 00 00 00 00 00 00 40   label = ""; g 0 (T, F.Cu) = (BLOCK,
+0170    00 00 00 00 00 00 00 00                   0); g 1 (T, In1.Cu) = (0,
+0178    00 00 00 00 00 00 00 00                   0); g 2 (T, B.Cu) = (0,
+0180    05 00 00 00 00 00 00 40                   5); g 3 (W, F.Cu) = (BLOCK,
+0188    05 00 00 00 00 00 00 00                   5); g 4 (W, In1.Cu) = (0,
+0190    00 00 00 00 05 00 00 00                   0); g 5 (W, B.Cu) = (5,
+0198    05 00 00 00 01 00 00 00                   5); novia = (1, 0); 2 bytes chunk padding
+```
+
+The `RUN ` payload is the 176-byte fixed part, `dirs` (12), `step` (12),
+`turn` (8), `layer_cost` (36), `layer_mode` (12), `producer` (4) and the
+three names (8, 12, 8): 288 bytes, a multiple of 8, so the chunk has no
+padding. The `GRDS` payload is 16 + 4 (empty label) + 6 grids × 2 cells × 4
++ 2 = 70 bytes, padded with 2 zero bytes to 72. The file ends at 0x1a0; a
+next chunk would start there.
+
+Python:
+
+```python
+import struct
+BLOCK = 1 << 30
+def s(b):
+    return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
+def chunk(tag, payload, t):
+    return struct.pack("<4sId", tag, len(payload), t) + payload + b"\0" * (-len(payload) % 8)
+hdr = struct.pack("<8sHHId", b"GRTRACE\0", 2, 0, 0, 1795392000.25)
+run = (struct.pack("<17iI12dii", 2, 1, 1, BLOCK, 250, 150, 400, 10, 4, 30, 3, 5, 5, 7, 5, 7,
+                   8, 0, 0.1, 0.0, 0.0, 0.2, 0.5, 0.3, 0.5, 0.4, 0.0, 0.0, 0.6, 0.3, 3, 2)
+       + struct.pack("<3i", 1, 0, 10) + struct.pack("<3i", 10, 16, 10)
+       + struct.pack("<2i", 0, 0) + struct.pack("<9i", 0, 250, 300, 250, 0, 250, 300, 250, 0)
+       + struct.pack("<3I", 0, 2, 0) + s(b"") + s(b"F.Cu") + s(b"In1.Cu") + s(b"B.Cu"))
+grids = [(BLOCK, 0), (0, 0), (0, 5), (BLOCK, 5), (0, 0), (5, 5)]
+grds = (struct.pack("<IIII", 0, 2, 3, 2) + s(b"")
+        + b"".join(struct.pack("<2i", *g) for g in grids) + bytes([1, 0]))
+data = hdr + chunk(b"RUN ", run, 0.5) + chunk(b"GRDS", grds, 0.75)
+```
+
+`tests/test_trace.py` writes this file with `gridrouter.tracefile` and
+compares it byte for byte.
+
+### 18.11 `NSET` net settings
+
+`Router.set_net(net, ...)` stores settings of one net that its later
+searches use: `no_via`, a via cost of its own and a rip budget of its own. A
+2.0 file records each call as one `NSET` that holds **all** of the net's
+settings after the call, not only those the call changed.
+
+Fixed part: 16 bytes, `struct` `"<iIiI"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `i32` | net | the router net number |
+| 4 | `u32` | nflags | bit 0 `no_via`: the net's searches make no layer change and end at no via site (`route_net`, `search`); its `drop_to_plane` routes nothing. Bit 3 `max_rips`: the net has a rip budget of its own, in `max_rips`. Other bits 0 (but see 18.13 and 18.14) |
+| 8 | `i32` | via_cost | the net's own via cost, `-1`: none (the router's `layer_cost`). It is charged as `SRCH`.`via_cost` is ([18.5](#185-srch-in-20)) |
+| 12 | `u32` | max_rips | with `nflags` bit 3: the net's own rip budget, `0 <= max_rips < 2^31`; 0 when bit 3 is clear (no budget of its own). A file written before the budget existed has 0 here and bit 3 clear |
+
+In a session with `CLSS` (a router with net classes) every `NSET` is 24
+bytes: these 16, then `i32 cls` (the net's class, an index into `CLSS`) and
+`u32 reserved` (0), and `nflags` bit 1 is `allow_fallback`
+([18.13](#1813-net-classes)). Later 2.x minors append further settings after
+the last field ([18.9](#189-room-for-later-2x-minors)); a reader ignores bytes
+after the fields it knows ([3.3](#33-general-chunk-rules)).
+
+**Emission.**
+
+- One `NSET` for each `set_net` call, written after the call returns,
+  whether or not it changed a setting. A call that raised writes nothing.
+- At `attach`, after the `GRDS` "attach" (and after `NETS`, when `attach`
+  writes one): one `NSET` for each net that has a setting other than its
+  default, in ascending net order. So a reader knows every net's settings at
+  every chunk of the session.
+- Format 1.0 has no `NSET`; a major-1 recorder refuses per-net settings
+  ([18.7](#187-choosing-the-version)).
+- `drop_to_plane` on a `no_via` net searches nothing: its `DROP` (`ok = 0`)
+  has no `SRCH` before it, the zero-search case of
+  [6](#6-order-guarantees) rule 8.
+
+**Meaning.** A net's settings hold from its `NSET` to its next `NSET` or the
+next `RUN `; before its first `NSET` every setting is the default (`nflags`
+0, `via_cost` -1). They change no copper ([8](#8-copper-state-at-any-point-normative))
+and no grid. Each `SRCH` carries the values it actually ran with (`qflags`,
+`via_cost`); they differ from the net's settings when the call gave its own
+`no_via` or `via_cost` argument.
+
+**Rip budget.** A net with bit 3 may cause at most `max_rips` rip-ups through
+its own `route_net` calls between two snapshots, on top of the router's
+`MAX_RIPS`: a rip-up is one relaxed `SRCH` of an `RNB ` of that net that found
+a path, so one `RBLD` with that `route_id` (whatever it rips). Once the net's
+count of those since the last `SNAP` (or since the `snapshot()` before attach)
+reaches `max_rips`, its relaxed attempts are skipped, as when `Router.rips`
+reaches `MAX_RIPS` ([6](#6-order-guarantees) rule 6). The count is not reset
+when the net is ripped or rebuilt, nor by an `NSET`; only a snapshot resets it.
+The file does not hold the count itself: a reader counts those `RBLD` chunks
+since the session's last `SNAP`. When the snapshot was made before attach,
+the rip-ups made between it and attach are not in the file
+([14](#14-what-the-format-does-not-capture) item 2), so the count read is then
+a lower bound.
+
+**Reading.** `NSET` is a router chunk: one before the first `RUN ` or in a
+session whose `RUN ` is corrupt is an error, as for the other router chunks
+([10](#10-reader-algorithm)); `check` warns about one inside a `route_net`,
+one with `via_cost < -1`, one with an unknown `nflags` bit and one whose
+`max_rips` is 2^31 or more, or not 0 while bit 3 is clear. `replay` gives
+`net_settings`, `{net: (no_via, via_cost)}` of the nets whose `no_via` or
+`via_cost` differ from the defaults, and `net_rips`, `{net: max_rips}` of the
+nets with bit 3.
+
+Example: net 3 set to `no_via` with a via cost of 400:
+
+```
+03 00 00 00 01 00 00 00 90 01 00 00 00 00 00 00
+```
+
+The same net also given a rip budget of 5 (`nflags` 9 = bits 0 and 3):
+
+```
+03 00 00 00 09 00 00 00 90 01 00 00 05 00 00 00
+```
+
+### 18.12 `LOCK` lock and unlock
+
+`Router.lock(net)` locks a net: its copper stays as it is until
+`Router.unlock(net)` or the next `snapshot()`. A 2.0 file records each call
+as one `LOCK`.
+
+Fixed part: 8 bytes, `struct` `"<iI"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `i32` | net | the router net number, `0 < net < BLOCK` |
+| 4 | `u32` | op | 1 `lock`, 0 `unlock` |
+
+Later 2.x minors append fields after offset 8; a reader ignores bytes after
+the fields it knows ([3.3](#33-general-chunk-rules)).
+
+**Emission.**
+
+- One `LOCK` for each `lock` or `unlock` call, written after the call
+  returns, whether or not it changed anything (locking a locked net, or
+  unlocking one that is not locked). A call that raised writes nothing.
+- At `attach`, after the `GRDS` "attach", the `NETS` and the `NSET` chunks:
+  one `LOCK` with `op = 1` for each locked net, in ascending net order. So a
+  reader knows every lock at every chunk of the session.
+- Format 1.0 has no `LOCK`; a major-1 recorder refuses locks
+  ([18.7](#187-choosing-the-version)).
+
+**Meaning.** A net is locked from a `LOCK` with `op = 1` to the next `LOCK`
+of that net with `op = 0`, the next `SNAP` or the next `RUN `. Locks change
+no copper ([8](#8-copper-state-at-any-point-normative)); copper still goes
+only through `RIP `. While a net is locked:
+
+- **Calls on it are refused.** `route_net`, `commit`, `add_via`,
+  `drop_to_plane` and `rip` of a locked net raise before they do anything.
+  The recorder writes no chunk for such a call: no `RNB ` / `RNE `, no
+  `DROP`, no `RIP ` (an exception to the "also if it raises" of `RNE ` and
+  `DROP` in [5](#5-what-the-recorder-emits-and-when)).
+- **`rebuild` skips it.** A name in `rebuild`'s `drop` whose `Router.log`
+  entry belongs to a locked net rips nothing and keeps its log entry. Its
+  `RBLD` `nets[k]` is `-1`, as for a name with no log entry
+  ([7.13](#713-rbld-one-rebuild)), and no `RIP ` follows for it
+  ([6](#6-order-guarantees) rule 7). So the net's copper survives the
+  rebuild.
+- **It is never a rip-up victim.** After a snapshot, the router folds the
+  locked net's claims into its permanent grids (`hardT`, `hardW`,
+  `hard_novia`), so a relaxed `SRCH` cannot cross its copper and no `RBLD`
+  inside a `route_net` names it.
+- **`SNAP` ends every lock.** All copper becomes permanent, the locked nets'
+  too, and no net is locked after a `SNAP`. When a direct grid write landed
+  on a cell of a locked net, the router warns at the snapshot (a
+  `direct_write` warning); the warning is not recorded.
+
+Before the router's first snapshot every claim is permanent already; a lock
+there only refuses those calls until the snapshot ends it.
+
+**Reading.** `LOCK` is a router chunk: one before the first `RUN ` or in a
+session whose `RUN ` is corrupt is an error, as for the other router chunks
+([10](#10-reader-algorithm)). `check` warns about a `LOCK` inside a
+`route_net`, one with `op > 1` or a net outside `0 < net < BLOCK`, and about
+an `RNB `, `CMIT`, `VIA `, `DROP` or `RIP ` of a net that is locked, and an
+`RBLD` whose `nets` names a locked net. `replay` gives `locked`, the set of
+nets locked at the replayed chunk.
+
+Example: net 7 locked:
+
+```
+07 00 00 00 01 00 00 00
+```
+
+### 18.13 Net classes
+
+A router built with a class table (`Router(classes=..., rules=...)`,
+README "Net classes") has one grid level per victim kind of the table (a
+track width and clearance, or a via size and clearance, after identical ones
+are merged), 2 to 8, and one no-via plane per via size, 1 to 8. Each class has
+a track level, a via level and a plane; the router claims and searches by class.
+A 2.0 file records such a router with the changes below; a router without
+classes writes none of them, so its files are byte for byte as before. Format
+1.0 cannot record a class router ([18.7](#187-choosing-the-version)).
+
+**`CLSS` class table.** One per session of a class router, written by
+`attach` after the `GRDS` "attach" and the `NETS` (if any) and before the
+`NSET` and `LOCK` chunks. It is a router chunk ([10](#10-reader-algorithm)).
+A session without `CLSS` is a router without classes.
+
+Fixed part: 64 bytes, `struct` `"<IIIIiI5d"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `u32` | nclass | number of classes, at least 1 |
+| 4 | `u32` | nlev | number of levels; equals `RUN `.`nlev` |
+| 8 | `u32` | nplanes | number of no-via planes (via sizes), 1 to 8 |
+| 12 | `u32` | cflags | bit 0 `edge_safe`, bit 1 `merge_levels` (README "Net classes") |
+| 16 | `i32` | default | index of the default class (the class of a net with no `NSET`) |
+| 20 | `u32` | reserved | 0 |
+| 24 | `f64` | hole_clearance | mm |
+| 32 | `f64` | hole_to_hole | mm |
+| 40 | `f64` | via_pad_dist | mm |
+| 48 | `f64` | edge_clearance | mm; `-1`: none (no edge frame) |
+| 56 | `f64` | pad_clearance | mm; `-1`: none (each class's own clearance) |
+
+Variable part, starting at offset 64, in this order:
+
+| Field | Type | Meaning |
+|---|---|---|
+| planes | `nplanes × (f64 via_dia, f64 drill, f64 zone)` | plane `s`: its via size in mm and the no-via margin around a pad on it (`add_pad`) |
+| edge | `f64[nlev]` | edge frame width in mm per level (0 with no frame) |
+| classes | `nclass × (f64 track, f64 clearance, f64 via_dia, f64 drill, f64 h_via, i32 fallback, i32 level, i32 via_level, i32 plane, f64 pad_margin[nlev], i32 rad_track[nlev], i32 rad_via[nlev], i32 rad_space[nplanes], align8)` | per class: its sizes in mm, `h_via` (the via's half-width over its clearance), `fallback` (a class index, `-1`: none), its track level, via level and plane, its pad margin in mm per level, the radius in cells its track and its via claim on each level and the hole-to-hole radius of its via on each plane |
+| level_kind | `u32[nlev]` | per level: bit 0 a track level, bit 1 a via level (both: merged) |
+| name | `nclass × str` | class names, in class order |
+
+Class `k` of the table is named `name[k]`; every class index in the file is
+an index into this table.
+
+**Changed chunks in a session with `CLSS`.**
+
+| Chunk | Change |
+|---|---|
+| `NSET` | 24 bytes: + `i32 cls` (the net's class), `u32 reserved`; `nflags` bit 1 `allow_fallback` (the net may be laid at its class's fallback) |
+| `SRCH` | `level`, `via_level` and `via_plane` (offset 132) are the searched class's track level, via level and plane |
+| `CMIT` | the `reserved` field at 36 is `cls`: the class index + 1 of the commit (0: none); `width_mm` and the stub widths are that class's track width; the claim radii are the class's `rad_track` (+ `power` on each) |
+| `VIA ` | 40 bytes: + `i32 cls` (the via's class index) and `u32 reserved`; the via claims the class's `rad_via` (+ `power`) on every level and `rad_space[s]` on every plane `s` |
+| `PAD ` | 96 bytes: + `u32 pflags` (bit 0 `allow_vias`: no no-via zone around the pad) and `i32 cls` (the class of the pad's net when it was added); `d_t`, `d_w` are its margins on levels 0 and 1, `d_novia` its zone on plane 0; the margins on every level are the class's `pad_margin` + `cell × power` and the zone on plane `s` is `planes[s].zone` |
+| `GRDS` | after `novia` (plane 0): planes `1 .. nplanes - 1`, `u8[nc]` each (`which = 1`: the snapshot's) |
+
+A `PAD ` of a router without classes that was added with `allow_vias=True`
+is also 96 bytes, with `cls = -1`. A reader takes the fields it knows by the
+payload length.
+
+**Meaning.** A net's class and `allow_fallback` hold from its `NSET` to its
+next `NSET` or the next `RUN `; a net with no `NSET` is of the default class,
+without fallback. `route_net` searches each pad at the net's class, then at
+its fallback class if allowed, then through other nets' copper at the class
+and again (at the fallback if allowed); `drop_to_plane` at the class, then
+the fallback if allowed. The class of each search and commit is in its
+`SRCH` and `CMIT`. Copper replays as in [8](#8-copper-state-at-any-point-normative).
+
+**Reading.** `replay` gives `classes` (the session's `CLSS` as a namespace
+like `gridrouter.class_table()`'s, or `None`) and `net_class`, `{net: (class
+name, allow_fallback)}` of the nets whose class or `allow_fallback` differs
+from the default. `check` reports a `CLSS` whose `nlev` differs from the
+`RUN `'s or whose indices are out of range as an error, and warns about a
+second `CLSS` in a session, an `NSET`, `CMIT` or `VIA ` class index outside
+the table and a `SRCH` `via_plane` outside it.
+
+### 18.14 Links layers and planes
+
+A router built with layers of mode `links` or with planes (`Router(layers=[...,
+{"mode": "links", "plane_net": 1, ...}])`, README "Links layers and planes")
+has:
+
+- **Links layers.** Each layer of mode `links` has an area (the cells where
+  links may run) and a link radius. A search may restrict its states on such a
+  layer to the layer's **links mask**: the area cells whose squared Euclidean
+  distance in cells to the nearest **seed** cell is at most `link_r2`. The
+  seeds are cell indices (no layer): for `route_net`, the cells of the pad
+  being reached and of the pads already joined; for any other search, every
+  source and target cell.
+- **Planes.** A plane is a net's copper on one layer, a layer of mode `links`
+  or `none` (on a `none` layer only vias, pads and fixed copper cut it: no
+  path runs there). Its **plane cells** are the cells of its outline not
+  **cut** by other-net copper: each other-net track cell on the layer, each
+  other-net via and each other-net pad on the layer clears a disc (a
+  rectangle for a pad) around it. The router keeps one **cut plane** per
+  plane, a byte plane like a no-via plane; it is derived state and not in
+  `GRDS`. A path or via that would raise the plane's number of pieces (4-connected
+  components of the plane cells, raw or at any level of the neck test) is refused by
+  `route_net` and `drop_to_plane`, which then search again with the refused
+  link run banned (`SRCH`.`ban`) or the refused via cell banned (`vban`).
+
+A router without these writes none of the changes below, so its files are
+byte for byte as before. Format 1.0 cannot record such a router
+([18.7](#187-choosing-the-version)).
+
+**`PLNE` links layers and planes.** One per session of such a router,
+written by `attach` after the `GRDS` "attach", the `NETS` (if any) and the
+`CLSS` (if any), and before the `NSET` and `LOCK` chunks. It is a router chunk
+([10](#10-reader-algorithm)). A session without `PLNE` has no links layers
+and no planes.
+
+Fixed part: 16 bytes, `struct` `"<IIII"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `u32` | nentry | number of entries, one per layer that is a links layer or carries a plane, in layer order |
+| 4 | `u32` | link_retries | `Router(link_retries=)`: refused searches of a pad before the last search without links layers |
+| 8 | `u32` | nkind | number of copper kinds of the cut radii: the class count of the session's `CLSS`; 2 without `CLSS` (kind 0 a thin track, kind 1 a wide one) |
+| 12 | `u32` | reserved | 0 |
+
+Then `nentry` entries, each starting at a multiple of 8 from the payload
+start. Entry fixed part: 56 bytes, `struct` `"<iiIIddddii"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `i32` | layer | the router layer, `< nl` |
+| 4 | `i32` | plane_net | the plane's net, 0: no plane on this layer |
+| 8 | `u32` | eflags | bit 0 `links` (the layer has mode `links`: `area` and `link_max` follow), bit 1 `plane` (`plane_net` > 0: the plane fields follow) |
+| 12 | `u32` | neck_lo2 | the lowest level of the neck test, a squared distance in cells (see Pieces); 0 if `min_neck` is 0 or without bit 1 |
+| 16 | `f64` | link_max | mm; 0 without bit 0 |
+| 24 | `f64` | min_neck | mm; a neck this wide or narrower counts as a split; 0 without bit 1 |
+| 32 | `f64` | clearance | the plane clearance given, mm; -1: none given (each class's clearance; 0.2 mm without classes) |
+| 40 | `f64` | antipad | the antipad given, mm; -1: derived per class; -2: given per class (see `cut_via`) |
+| 48 | `i32` | link_r2 | the squared link radius in cells: `floor((link_max / cell)^2)`, at most `2^31 - 1`; 0 without bit 0 |
+| 52 | `i32` | neck_hi2 | the highest level of the neck test, a squared distance in cells, `>= neck_lo2` (see Pieces); 0 if `min_neck` is 0 or without bit 1 |
+
+With bit 1, then: `i32 cut_track[nkind]` (the disc radius in cells a track
+cell of each kind clears, before `power`), `i32 cut_via[nkind]` (the same for
+a via), zero padding to a multiple of 8, `f64 pad_margin[nkind]` (mm a pad of
+a net of each kind is grown by, before `cell × power`; without `CLSS` both are
+the plane clearance), `u8 outline[nc]` (1: the plane may be there; the
+outline with the keep-out removed), zero padding to a multiple of 8.
+
+With bit 0, then: `u8 area[nc]` (1: links may run there), zero padding to a
+multiple of 8.
+
+**Cutting.** Copper of net `n` cuts plane `P` (net `p`, layer `L`) when
+`n != p`: a `CMIT` cell on `L` clears a disc of `cut_track[kind] + power`
+around it, `kind` the `CMIT`'s class (without `CLSS`: 1 if `C_WIDE`, else 0);
+a via (a `CMIT` layer change or `end_via`, a `VIA `) clears `cut_via[kind] +
+power` on every plane; a `PAD ` of net `n` on `L` clears its rectangle grown
+by `pad_margin[kind of n] + cell × power` (the cells whose centre is within it,
+as for the pad's own claim). A `RIP ` gives back what the removed copper cut.
+Disc radii follow [7.5](#75-disc-claim_disc). The plane cells at a chunk are
+the outline cells that no live copper (and no pad) cuts.
+
+**Pieces.** `route_net` and `drop_to_plane` refuse a path when laying it
+would raise the number of 4-connected pieces of a plane's cells, raw or at
+any level of the neck test: for each integer `v` from `neck_lo2` to
+`neck_hi2`, the pieces of the plane cells at squared Euclidean distance
+`>= v`, in cells, from every cell that is not a plane cell (the grid's
+outside included). Without a neck test (`neck_hi2` 0) only the raw count
+counts. The router derives the two levels from `min_neck`, `cell` and the
+cut radii (README "Links layers and planes", "The neck test"); a reader
+takes them as recorded. A link run longer than `link_max` (the sum of its
+steps, `cell` or `cell × √2`) is refused too. The refusals are not recorded
+as chunks: the refused `SRCH` has a path and no `CMIT` follows it, and the
+next `SRCH` of the pad carries the bans.
+
+**Changed chunks in a session with `PLNE`.**
+
+| Chunk | Change |
+|---|---|
+| `SRCH` | `fixed_len` 152: + `u32 links_mask` (136, bit `l`: the states on layer `l` were limited to its links mask), `u32 nseed` (140), `u32 nvban` (144), `u32 reserved` (148, 0); the variable part is `src`, `tgt`, `ban`, `vban[nvban]` (cell indices, no layer: no layer change there, and a `via_goal` search did not end there at a new via), `seed[nseed]` (cell indices: the seeds of the links masks), `path`, then the trace as in [18.5](#185-srch-in-20). `layer_mask` is the mask the search ran with: without the links layers for a net set `use_links=False` and for the last search of a pad after its refusals |
+| `NSET` | `nflags` bit 2 `no_links`: the net is set `use_links=False` (its searches use no links layer) |
+| `DROP` | rule 8 of [6](#6-order-guarantees) becomes: preceded by 1 or more `SRCH` and one `CMIT` on success, by 0 or more `SRCH` and no `CMIT` on failure |
+| `RNB ` / `RNE ` | rule 6 of [6](#6-order-guarantees): each attempt of a pad may have several `SRCH` (a refused path is searched again), up to `link_retries + 2` per pad in all, before its `RBLD` (a relaxed attempt) or its `CMIT` |
+
+A reader that reads a 2.0 `SRCH` with `fixed_len >= 152` reads `vban` and
+`seed` after `ban`; a `SRCH` with `fixed_len` 136 has neither.
+
+**Meaning.** The links layers and planes hold for the whole session. A net's
+`use_links` holds from its `NSET` to its next `NSET` or the next `RUN `.
+Copper replays as in [8](#8-copper-state-at-any-point-normative); the plane
+cells and the links masks follow from it as above.
+
+**Reading.** `replay` gives `planes` (the session's `PLNE`, or `None`) and
+`no_links`, the set of nets set `use_links=False`. A `PLNE` entry with a
+`layer` of 8 or more or an unknown `eflags` bit makes the chunk corrupt (the
+masks that follow cannot be found). `check` reports a `PLNE`
+entry outside these bounds as an error, and warns about a second `PLNE` in a
+session, an entry whose `links` bit disagrees with the `RUN ` layer mode, a
+plane net outside `0 < net < BLOCK`, a plane entry whose `neck_hi2` is
+below its `neck_lo2` or whose `neck_lo2` is 0 while `neck_hi2` is not, a
+`SRCH` `links_mask` bit of a layer
+without a links entry, a `vban` or `seed` cell `>= nc`, and an `NSET` with
+bit 2 in a session without links layers.
+
+### 18.15 `FIXD` fixed copper
+
+`Router.add_fixed_segment(net, layer, x0, y0, x1, y1, width)` and
+`Router.add_fixed_via(net, x, y, dia, drill)` lay **fixed copper**: a track or
+a through via that is already on the board (README "Fixed copper"). The
+router claims around it permanently, never rips it, does not return it from
+`routes()`, and lets its own net join it. A 2.0 file records each call as one
+`FIXD`. A router without fixed copper writes none, so its files are byte for
+byte as before. Format 1.0 cannot record fixed copper
+([18.7](#187-choosing-the-version)).
+
+Fixed part: 72 bytes, `struct` `"<iIiiII6d"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `i32` | net | the router net number, `0 < net < BLOCK` |
+| 4 | `u32` | kind | 0 a segment, 1 a via |
+| 8 | `i32` | layer | a segment: its router layer, `< nl`; a via: `-1` (every layer) |
+| 12 | `i32` | cls | in a session with `CLSS`: the class index of `net` when the piece was laid (its claims follow that class); else `-1` |
+| 16 | `u32` | piece | the piece's id: 0 for the router's first piece, then one more for each |
+| 20 | `u32` | reserved | 0 |
+| 24 | `f64` | x0 | mm, router grid ([9](#9-coordinates)): a segment's start, a via's centre |
+| 32 | `f64` | y0 | |
+| 40 | `f64` | x1 | a segment's end; a via: `x0` |
+| 48 | `f64` | y1 | a via: `y0` |
+| 56 | `f64` | width | mm: a segment's width, a via's diameter |
+| 64 | `f64` | drill | mm: a via's drill; 0 for a segment |
+
+Later 2.x minors append fields after offset 72; a reader ignores bytes after
+the fields it knows ([3.3](#33-general-chunk-rules)).
+
+**Emission.**
+
+- One `FIXD` for each `add_fixed_segment` or `add_fixed_via` call, written
+  after the call returns. A call that raised writes nothing.
+- At `attach`, after the `GRDS` "attach", the `NETS`, `CLSS`, `PLNE`, `NSET`
+  and `LOCK` chunks: one `FIXD` for each piece the router has, in piece order.
+  So a reader knows every piece at every chunk of the session.
+- A major-1 recorder refuses fixed copper ([18.7](#187-choosing-the-version)).
+
+**Meaning.** A piece is there from its `FIXD` to the next `RUN `. It is not
+copper in the sense of [8](#8-copper-state-at-any-point-normative): it has no
+copper id and no `RIP ` removes it. The **centre line** is the segment from
+(`x0`, `y0`) to (`x1`, `y1`) (a point for a via); the piece is on its `layer`
+(a via: on every layer). All distances are exact, in integer nanometres
+(`round(mm * 10^6)`), from cell centres (`i * cell`, `j * cell`). At the call,
+before anything else is recorded, the router:
+
+1. **Claims** permanently, as a `RECT` does: on each level, every cell of the
+   piece's layers whose centre is closer than `s` to the centre line, with
+   - without `CLSS`: `s = width / 2 + pad_clear[level]` (`RUN `), levels 0 and 1;
+   - with `CLSS`: `s = h + max(c, c_v) + h_v`, the largest over the victim kinds
+     of the level (`c_v`, `h_v` as in [18.13](#1813-net-classes)), with `c` the
+     clearance of class `cls`, `h = width / 2` for a segment and `h =
+     max(width / 2 + c, drill / 2 + hole_clearance) - c` for a via. With
+     `edge_safe` (`CLSS` `cflags` bit 0), also both ends of every 8-direction
+     step between two cells not claimed so that passes closer than `s`.
+
+   A via also claims on each no-via plane: without `CLSS` the cells (`i`,
+   `j`) with `(i * cell - x0)^2 + (j * cell - y0)^2 <= (r^2 + r) * cell^2`, `r
+   = r_via_space`; with `CLSS` on plane `p` the cells closer than `drill / 2 +
+   hole_to_hole + planes[p].drill / 2`. In a session with `PLNE` the piece cuts
+   each plane of another net on its layers: the cells closer than `width / 2 +
+   pad_margin[kind]` (a segment), or than the larger of `width / 2 +
+   pad_margin[kind]`, the antipad given (`PLNE` `antipad` >= 0, or the class's
+   own) and, with `CLSS`, `drill / 2 + hole_clearance` (a via); `kind` is `cls`
+   (0 without `CLSS`). A piece that raises a plane's piece count is laid all the
+   same; the router warns (`plane_split`), and the warning is not recorded.
+2. **Opens its centre line** to its net: its **centre-line cells**, every cell
+   whose closed square (side `cell`, around the cell centre) meets the centre
+   line, take the value `net` on the net's **track levels** on the piece's
+   layers, in place of whatever other claims left there. The track levels are
+   level 0 without `CLSS`; with `CLSS`, the track levels of class `cls` and of
+   its fallback class, less their via levels. Via levels and no-via planes are
+   not opened, so the net may not drop a via there that another net's claim
+   forbids.
+
+At every `SNAP`, before everything becomes permanent, the router opens the
+centre lines of all pieces again (claims made after a piece, by pads or other
+pieces, may have covered them). The `GRDS` after the `SNAP` shows the result.
+
+**Joins.** `route_net` may join a piece at any of its centre-line cells. A
+`CMIT` of the piece's net whose first or last cell is a centre-line cell of it
+ends with one straight stub (in the `CMIT`'s stub list) from the point of the
+centre line nearest that cell's centre to the cell centre, instead of the two
+axis-parallel stubs to a pad's centre; none when the cell centre lies on the
+centre line. A cell that is also a pad cell of the net (added before the piece)
+keeps the pad's stubs.
+
+**Reading.** `FIXD` is a router chunk: one before the first `RUN ` or in a
+session whose `RUN ` is corrupt is an error ([10](#10-reader-algorithm)).
+`check` warns about one outside the bounds of [18.6](#186-other-chunks-and-bounds),
+one whose `piece` is not the next of the session (0, 1, ...), and one inside a
+`route_net`. `replay` gives `fixed`: one tuple `(kind, net, layer, x0, y0, x1,
+y1, width, drill)` per piece in piece order, `kind` `"segment"` or `"via"`, a
+via's `layer` and a segment's `drill` `None`, as `Router.fixed` gives them.
+
+Example: piece 0, a 0.25 mm segment of net 3 on layer 0 from (1, 2) to (3, 2)
+mm, no classes:
+
+```
+03 00 00 00 00 00 00 00 00 00 00 00 ff ff ff ff
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 f0 3f
+00 00 00 00 00 00 00 40 00 00 00 00 00 00 08 40
+00 00 00 00 00 00 00 40 00 00 00 00 00 00 d0 3f
+00 00 00 00 00 00 00 00
+```
+
+### 18.16 `RSRV` and `RLSE` reservations
+
+`Router.reserve(net, cells=..., area=..., ...)` reserves room for a net
+(README "Reservations"): the router holds the reserved cells for that net, so
+no other net's search enters them, no relaxed search crosses them and nothing
+rips them, while the net's own searches go through them as through its own
+copper. `Router.release(rid)` ends one reservation and
+`Router.release_net(net)` all of a net's. A reservation is not copper in the
+sense of [8](#8-copper-state-at-any-point-normative): it has no copper id, no
+`RIP ` removes it, it is not in `ROUT` and it cuts no plane
+([18.14](#1814-links-layers-and-planes)). A 2.0 file records each reservation
+made as one `RSRV` and each one released as one `RLSE`. A router without
+reservations writes neither, so its files are byte for byte as before. Format
+1.0 cannot record reservations ([18.7](#187-choosing-the-version)).
+
+**`RSRV`.** Fixed part: 88 bytes, `struct` `"<iiIIIIiiiiIIII4d"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `i32` | rid | the reservation id `Router.reserve` returned: 1 for the router's first reservation, then one more for each; never reused |
+| 4 | `i32` | net | the router net number, `0 < net < BLOCK` |
+| 8 | `u32` | kind | 0 cells, 1 area |
+| 12 | `u32` | rflags | bit 0 `used`: the reservation's state when the chunk was written (always 0 for a `reserve` call); bit 1 `snapped`: the router had made a snapshot when the chunk was written. Other bits 0 |
+| 16 | `u32` | layers | kind 1: bitmask of the layers the area is on; kind 0: 0 |
+| 20 | `u32` | nrad | kind 0: `nlev`, the number of radii; kind 1: 0 |
+| 24 | `i32` | i0 | kind 1: the cell box of the area, inclusive; kind 0: 0 |
+| 28 | `i32` | j0 | |
+| 32 | `i32` | i1 | |
+| 36 | `i32` | j1 | |
+| 40 | `u32` | ncell | kind 0: the number of `cells`; kind 1: 0 |
+| 44 | `u32` | nanchor | the number of `anchors` |
+| 48 | `u32` | ncov | the number of `cov` |
+| 52 | `u32` | reserved | 0 |
+| 56 | `f64` | x0 | kind 1: the `area` argument in mm, router grid ([9](#9-coordinates)); kind 0: 0 |
+| 64 | `f64` | y0 | |
+| 72 | `f64` | x1 | |
+| 80 | `f64` | y1 | |
+
+Variable part, starting at offset 88, in this order: `rad` (`i32[nrad]`: the
+radius in cells on each level), `cells` (`cell[ncell]`), `anchors`
+(`cell[nanchor]`), `cov` (`cell[ncov]`: anchors the net has reached since the
+last `SNAP` or `RIP ` of it, a subset of `anchors`). Later 2.x minors append
+fields after the variable part; a reader ignores bytes after the fields it
+knows ([3.3](#33-general-chunk-rules)).
+
+**Held cells.** Kind 0: around each cell `layer * nc + idx` of `cells`, on
+every level `lev` of `layer`, the disc of radius `rad[lev]` around its
+`(i, j)` (the disc of [7.5](#75-disc-claim_disc)), clipped to the grid. The
+recorder writes the radii the router used: a commit's track radii of the net
+(its class's, with `CLSS`) plus `power`. Kind 1: on every level of each layer
+in `layers`, the cells `i0 .. i1` x `j0 .. j1`; they are the cells a
+`claim_rect` of the area with margin 0 claims.
+
+**States.** A reservation is **active** from its `RSRV` (`used` clear) or
+**used** (`used` set), until it ends.
+
+- **Active.** Every held cell holds `net` on its level, folded as a claim of
+  `net` is ([7.8](#78-grds-occupancy-grids): a cell also held by another net
+  or `BLOCK` holds `BLOCK`), in the live grids and in the snapshot grids
+  alike. So no other net's search enters it, a relaxed `SRCH` (`relax`) does
+  not cross it, and no `RBLD` names its net for it.
+- **Used.** A used reservation holds nothing: its cells hold what the other
+  claims give. A relaxed `SRCH` of another net does not enter a held cell of
+  its `level` that the reservation's net claims since the last `SNAP` (the
+  **relax ban**: ripping that net would restore the reservation over the
+  path, so the rip would be wasted).
+- **Use.** Each `CMIT` of `net` adds to `cov` the anchors that are cells of
+  its `path`. When `cov` then holds every anchor of an active reservation that
+  has at least one, the reservation is used if the router has made a
+  snapshot (bit 1 of its `RSRV`, or a `SNAP` since), and ends otherwise (that
+  copper is permanent: nothing can restore it). No chunk is written for this.
+- **Restore.** A `RIP ` of `net` after a snapshot empties `cov` of each of the
+  net's reservations, and makes a used one active again.
+- **`SNAP`.** A used reservation ends there. An active one stays, still not
+  permanent: its reached anchors (`cov`) are dropped from `anchors` and `cov`
+  is emptied. The `GRDS` (`which = 1`) after the `SNAP` shows its cells
+  holding `net`.
+- **`RLSE`** ends a reservation: its cells hold again exactly what a router
+  that never reserved them holds.
+
+A reservation with no anchors is never used; only an `RLSE` ends it. These
+changes of state have no chunk of their own: a reader derives them from the
+`CMIT`, `RIP ` and `SNAP` chunks in file order.
+
+**`RLSE`.** Fixed part: 8 bytes, `struct` `"<ii"`: `i32 rid` (offset 0) and
+`i32 net` (offset 4), the reservation's net. Later 2.x minors append fields
+after offset 8.
+
+**Emission.**
+
+- One `RSRV` for each `reserve` call, written after the call returns, with
+  `used` clear, `ncov = 0` and the anchors the router took (the call's, or
+  its default). A call that raised writes nothing.
+- At `attach`, after the `GRDS` "attach", the `NETS`, `CLSS`, `PLNE`, `NSET`,
+  `LOCK` and `FIXD` chunks: one `RSRV` for each live reservation, in `rid`
+  order, with its current state, its anchors still needed and its `cov`. So a
+  reader knows every reservation at every chunk of the session.
+- One `RLSE` for each reservation a `release` or `release_net` call ends,
+  written after it ends, in `rid` order. A call that raised writes nothing.
+- A major-1 recorder refuses reservations ([18.7](#187-choosing-the-version)).
+
+**Reading.** `RSRV` and `RLSE` are router chunks ([10](#10-reader-algorithm)).
+`check` warns about one inside a `route_net`, one outside the bounds of
+[18.6](#186-other-chunks-and-bounds), an `RSRV` whose `rid` is not greater
+than every earlier one of the session, a `cov` cell that is not an anchor, an
+unknown `rflags` bit, and an `RLSE` of a reservation that is not live (never
+made, released, or ended by its use or a `SNAP`) or whose `net` differs from
+the reservation's. `replay` gives `reservations`, `{rid: (net, state)}` of the
+live reservations at the replayed chunk, `state` `"active"` or `"used"`, as
+`Router.reservations` gives them.
+
+Example: reservation 1 of net 3, kind 0, written after a snapshot: radii 3
+and 5, cells 105 and 106, both of them anchors:
+
+```
+01 00 00 00 03 00 00 00 00 00 00 00 02 00 00 00
+00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 02 00 00 00 02 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 03 00 00 00 05 00 00 00
+69 00 00 00 6a 00 00 00 69 00 00 00 6a 00 00 00
+```
+
+### 18.17 `BVIA` block_vias
+
+`Router.block_vias(x0, y0, x1, y1, net=None)` keeps vias of every net, its
+own too, out of a rectangle: it sets the rectangle's cells on every no-via
+plane, as `block_rect` does on `novia`, and leaves the value grids alone. A
+2.0 file records each call as one `BVIA`. A router that never calls it writes
+none. Format 1.0 cannot record it ([18.7](#187-choosing-the-version)).
+
+Fixed part: 56 bytes, `struct` `"<iIiiii4d"`.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | `i32` | net | `BLOCK`: none given (permanent); else the net the area is claimed for, `0 < net < BLOCK` |
+| 4 | `u32` | nplanes | the no-via planes set: `0 .. nplanes - 1`, every plane of the router (1 without `CLSS`; `CLSS`.`nplanes` with it) |
+| 8 | `i32` | i0 | the cell box, inclusive: `i0 = max(0, int(x0 / cell))`, `i1 = min(nx - 1, int(x1 / cell) + 1)`, and the same for `j` |
+| 12 | `i32` | j0 | |
+| 16 | `i32` | i1 | |
+| 20 | `i32` | j1 | |
+| 24 | `f64` | x0 | the call's rectangle in mm, router grid ([9](#9-coordinates)) |
+| 32 | `f64` | y0 | |
+| 40 | `f64` | x1 | |
+| 48 | `f64` | y1 | |
+
+**Meaning.** On each no-via plane `s < nplanes`, the cells `i0 .. i1` x
+`j0 .. j1` hold 1. With `net = BLOCK`, or before the router's first
+snapshot, this is permanent, like the no-via rectangle of `RECT` op 1. With a
+net, after a snapshot, the cells are claimed for that net as a via's no-via
+disc is: the net's next `RIP ` removes the claim (a cell stays 1 while
+anything else holds it), and a `SNAP` makes it permanent. It is not copper and
+has no copper id. A `block_vias` call of a locked net raises and writes
+nothing.
+
+**Emission.** One `BVIA` for each `block_vias` call, written after the call
+returns. A call that raised writes nothing. A major-1 recorder refuses it.
+
+**Reading.** `BVIA` is a router chunk ([10](#10-reader-algorithm)). `check`
+warns about one inside a `route_net` and one outside the bounds of
+[18.6](#186-other-chunks-and-bounds). The planes it sets are in the next
+`GRDS`.

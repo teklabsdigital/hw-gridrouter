@@ -52,6 +52,13 @@ private:
 // Appends bytes to a file (creating it).  Returns false on failure.
 bool append_file(const std::string &path, const unsigned char *data, std::size_t n);
 
+// M4: the 416-byte format 2.0 file of TRACE_FORMAT.md 18.10 (header, RUN,
+// GRDS), copied byte for byte from the spec's table.
+std::vector<unsigned char> spec_v2_example();
+
+// M4: the reason this reader gives for any major-2 file, for format 2.0.
+extern const char kV2Refusal[];
+
 } // namespace rvtest
 
 #endif // RV_TESTS_TRACE_UTIL_HPP
